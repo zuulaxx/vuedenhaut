@@ -1163,16 +1163,21 @@ async function loadBase(s, img, level) {
     let tex, lumP;
     if (s.kind === "wms") {
       const [w, h] = [800 << level, 810 << level];
-      const bmp = await fetchBitmap(baseUrls(s, img.t, level)[0]);
-      if (!img.checked && looksBroken(s, [{ b: bmp, x: 0, y: 0, w: 1, h: 1 }])) { bmp.close(); throw new Error("abîmée"); }
+      // image couleur absente chez EUMETSAT (cela arrive la nuit sur l'Europe) : on montre l'infrarouge seul,
+      // pris au même instant, plutôt que de sauter ce moment
+      let bmp = await fetchBitmap(baseUrls(s, img.t, level)[0]).catch(e => e), irOnly = false;
       const irB = await fetchBitmap(baseUrls(s, img.t, level)[1]).catch(() => null);
+      if (bmp instanceof Error) {
+        if (!irB) throw bmp;
+        bmp = await createImageBitmap(blackCanvas()); irOnly = true;
+      } else if (!img.checked && looksBroken(s, [{ b: bmp, x: 0, y: 0, w: 1, h: 1 }])) { bmp.close(); irB?.close(); throw new Error("abîmée"); }
       await uploadSlot();
       tex = makeTexture(w, h);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
       bmp.close();
       const irT = irB && gfTex(0, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, irB, false);
       if (irB) irB.close();
-      tex = nightMix(tex, w, h, irT, [1, 1, 0, 0], s, [0, 0, 1, 1], img.t);
+      tex = nightMix(tex, w, h, irT, [1, 1, 0, 0], s, [0, 0, 1, 1], img.t, irOnly);
     } else {
       const n = 1 << level, dir = sliderDir(s, img.t, level), jobs = [];
       for (let r = 0; r < n; r++) for (let c = 0; c < n; c++)
@@ -1591,9 +1596,14 @@ async function frFetch(t) {
   rec.state = "loading"; FR.raw.set(t, rec); FR.loading++;
   try {
     const [uGeo, uPan, uIr] = frUrls(t);
-    const [geo, pan, ir] = await Promise.all([fetchBlob(uGeo),
+    const [geo, pan, ir] = await Promise.all([fetchBlob(uGeo).catch(e => e),
       uPan ? fetchBlob(uPan).catch(() => null) : null, uIr ? fetchBlob(uIr).catch(() => null) : null]);
-    Object.assign(rec, { geo, pan, ir, state: "ok" });
+    // Image couleur absente chez EUMETSAT (il arrive qu'elle ne soit pas publiée la nuit) : la nuit, seul
+    // l'infrarouge montre les nuages de toute façon. On garde la HD avec l'infrarouge seul.
+    if (geo instanceof Error) {
+      if (!ir) throw geo;
+      Object.assign(rec, { geo: null, pan, ir, state: "ok" });
+    } else Object.assign(rec, { geo, pan, ir, state: "ok" });
   } catch (e) {
     rec.state = "fail"; rec.tries++; rec.retryAt = Date.now() + 20e3;
   } finally {
@@ -1621,18 +1631,20 @@ function frTextures() {
   const next = [...want].filter(t => frRawOk(t) && !FR.imgs.has(t)).sort((a, b) => urgency(a) - urgency(b));
   while (FR.busy < 2 && next.length) frProcess(next.shift());
 }
+const blackCanvas = () => { const c = new OffscreenCanvas(64, 60), x = c.getContext("2d"); x.fillStyle = "#000"; x.fillRect(0, 0, 64, 60); return c; };
 async function frProcess(t) {
   const raw = FR.raw.get(t), rec = { t, tex: null, loading: true };
   FR.imgs.set(t, rec); FR.busy++;
   let bm = [];
   try {
-    bm = await Promise.all([createImageBitmap(raw.geo), raw.pan && createImageBitmap(raw.pan), raw.ir && createImageBitmap(raw.ir)]);
+    bm = await Promise.all([raw.geo ? createImageBitmap(raw.geo) : createImageBitmap(blackCanvas()),
+      raw.pan && createImageBitmap(raw.pan), raw.ir && createImageBitmap(raw.ir)]);
     const lumP = luminanceAsync([{ b: bm[0], x: 0, y: 0, w: 1, h: 1 }], FR.w, FR.h);
     await uploadSlot();
     if (FR.imgs.get(t) !== rec) return;
     let tex = await frSharpen(bm[0], bm[1], bm[2]);
     const irT = bm[2] && gfTex(0, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bm[2], false);
-    tex = nightMix(tex, FR.w, FR.h, irT, [1, 1, 0, 0], MTG, FR.rect, t);
+    tex = nightMix(tex, FR.w, FR.h, irT, [1, 1, 0, 0], MTG, FR.rect, t, !raw.geo);
     rec.lum = await lumP;
     if (FR.imgs.get(t) !== rec) { gl.deleteTexture(tex); return; }
     rec.tex = tex; dirty = true;
@@ -1790,7 +1802,8 @@ void main(){
   float sd = dot(P, uSun);
   // l'image couleur n'a plus de données quand le soleil est à moins de ~3° au-dessus de l'horizon (EUMETSAT la laisse
   // en blanc, le CIRA y pose ses lumières de villes) : en dessous de 3,4°, infrarouge seul ; au-dessus de 7°, couleur seule
-  float dw = smoothstep(0.06, 0.12, sd);
+  // uIrK.x = 2 : image couleur absente chez EUMETSAT, image infrarouge seule partout
+  float dw = uIrK.x > 1.5 ? 0.0 : smoothstep(0.06, 0.12, sd);
   vec3 night = vec3(0.0);
   if (uIrK.x > 0.5 && dw < 1.0) {
     vec3 ir = textureLod(uIr, q * uIrMap.xy + uIrMap.zw, 0.0).rgb;
@@ -1803,7 +1816,7 @@ void main(){
 }`;
 let NM = null;
 // dayTex (W x H, couvrant la zone `rect` de l'image entière du satellite s) -> nouvelle texture jour / nuit
-function nightMix(dayTex, W, H, irTex, irMap, s, rect, t) {
+function nightMix(dayTex, W, H, irTex, irMap, s, rect, t, irOnly = false) {
   if (!NM) {
     NM = gfProgram(NIGHT_FS, ["uDay", "uIr", "uSize", "uRect", "uGeo", "uScl", "uIrMap", "uSun", "uIrK"]);
     NM.fb = gl.createFramebuffer();
@@ -1818,7 +1831,7 @@ function nightMix(dayTex, W, H, irTex, irMap, s, rect, t) {
   gl.uniform4fv(NM.u.uScl, scl.subarray(i, i + 4));
   gl.uniform4fv(NM.u.uIrMap, irMap);
   gl.uniform3fv(NM.u.uSun, sunVector(t));
-  gl.uniform3f(NM.u.uIrK, irTex ? 1 : 0, s.irLvl[0], s.irLvl[1]);
+  gl.uniform3f(NM.u.uIrK, irTex ? (irOnly ? 2 : 1) : 0, s.irLvl[0], s.irLvl[1]);
   gl.bindFramebuffer(gl.FRAMEBUFFER, NM.fb);
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, out, 0);
   gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
@@ -2620,7 +2633,7 @@ function stRender() {
         (d.passage ? `<br>+${d.passage.images} images · ${mo(d.passage.octets)} en ${dur(d.passage.dureeMs)}` : "") : "jamais"],
       d.prochainPassage && ["Prochain passage", `dans ${dur(Math.max(0, d.prochainPassage - now))} (${hm(d.prochainPassage)})`],
       ["Pas encore publiées par EUMETSAT", d.enAttente || 0],
-      ["Introuvables chez EUMETSAT", d.echecs || 0],
+      ["Introuvables chez EUMETSAT", d.echecs ? `${d.echecs}<br>jamais publiées par EUMETSAT ; la nuit, le site<br>utilise alors l'infrarouge seul` : 0],
       ["Écritures aujourd'hui", `${d.ecrituresJour} / ${d.limiteEcrituresJour} gratuites (plafond ${d.plafondEcritures || 900})`],
     ]);
   } else {
