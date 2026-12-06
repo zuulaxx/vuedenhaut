@@ -1,0 +1,13 @@
+# Caches et état locaux de Wrangler / npm
+.wrangler/
+node_modules/
+.dev.vars
+.env*
+
+# Réglages personnels de Claude Code (le launch.json, lui, est partagé)
+.claude/settings.local.json
+
+# Fichiers système
+Thumbs.db
+desktop.ini
+.DS_Store
