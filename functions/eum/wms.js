@@ -1,0 +1,46 @@
+// Cloudflare Pages Function : relais des images WMS d'EUMETSAT (view.eumetsat.int).
+// EUMETSAT met 2 à 4 s à fabriquer chaque image et n'en accepte que 8 à la fois par visiteur : en gardant
+// les images en cache dans le réseau Cloudflare, chaque image n'est fabriquée qu'une fois pour tous les visiteurs.
+// Seules les images horodatées (qui ne changent jamais) passent par ici, avec des paramètres vérifiés.
+
+const UPSTREAM = "https://view.eumetsat.int/geoserver/wms";
+const LAYER = /^[a-z0-9_]+:[a-z0-9_]+$/;
+const NUM = /^-?\d+(\.\d+)?$/;
+
+export async function onRequestGet({ request, waitUntil }) {
+  const q = new URL(request.url).searchParams;
+  const layers = q.get("layers") || "", fmt = q.get("format") || "", time = q.get("time") || "";
+  const bbox = (q.get("bbox") || "").split(","), w = +q.get("width"), h = +q.get("height");
+  if (q.get("request") !== "GetMap" || !LAYER.test(layers) || !/^image\/(jpeg|png)$/.test(fmt) ||
+      !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(time) || bbox.length !== 4 || !bbox.every(v => NUM.test(v)) ||
+      !(w >= 8 && w <= 4096 && h >= 8 && h <= 4096 && Number.isInteger(w) && Number.isInteger(h)))
+    return new Response("Requête refusée", { status: 400 });
+
+  // adresse reconstruite à partir des seuls paramètres vérifiés (même ordre pour tous : une seule entrée de cache)
+  const qs = `service=WMS&version=1.3.0&request=GetMap&layers=${layers}&styles=&crs=CRS:84&bbox=${bbox.join(",")}` +
+    `&width=${w}&height=${h}&format=${fmt}&time=${encodeURIComponent(time)}`;
+  const cache = caches.default;
+  const key = new Request(new URL(request.url).origin + "/eum/wms?" + qs);
+  const hit = await cache.match(key);
+  if (hit) return hit;
+
+  let up;
+  try {
+    up = await fetch(`${UPSTREAM}?${qs}`, { headers: { "User-Agent": "VueDenHaut/1.0" },
+      cf: { cacheEverything: true, cacheTtlByStatus: { "200-299": 604800, "404": 60, "500-599": 0 } } });
+  } catch (e) {
+    return new Response("Source indisponible", { status: 502 });
+  }
+  const type = up.headers.get("Content-Type") || "";
+  if (!up.ok || !type.startsWith("image/")) return new Response("Source indisponible", { status: up.ok ? 502 : up.status });
+
+  // heure pas (encore) disponible : le serveur renvoie l'image par défaut, qu'il ne faut surtout pas garder
+  const warning = up.headers.get("Warning") || "";
+  const keep = !/Default value/i.test(warning) && Date.parse(time) < Date.now();
+  const headers = { "Content-Type": type, "Access-Control-Allow-Origin": "*",
+    "Cache-Control": keep ? "public, max-age=604800, immutable" : "no-store" };
+  if (warning) headers.Warning = warning;
+  const res = new Response(up.body, { headers });
+  if (keep) waitUntil(cache.put(key, res.clone()).catch(() => {}));
+  return res;
+}

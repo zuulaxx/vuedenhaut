@@ -8,7 +8,7 @@
 
 const DEG = Math.PI / 180;
 const REQ = 6378.137, RPOL = 6356.7523;
-const EUM = "https://view.eumetsat.int/geoserver";
+const EUM = "https://view.eumetsat.int/geoserver";      // listes d'images ; les images passent par le relais /eum/wms
 const BASE_URL = "https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi?SERVICE=WMS&REQUEST=GetMap&VERSION=1.1.1" +
   "&LAYERS=BlueMarble_NextGeneration&SRS=EPSG:4326&BBOX=-180,-90,180,90&WIDTH=4096&HEIGHT=2048&FORMAT=image/jpeg";
 const FOV = 32 * DEG, TAN_HALF = Math.tan(FOV / 2);
@@ -750,7 +750,7 @@ const sliderDir = (s, t, level) => {
   const ts = s.tsStr.get(t);
   return `/slider/imagery/${ts.slice(0, 4)}/${ts.slice(4, 6)}/${ts.slice(6, 8)}/${s.key}---full_disk/geocolor/${ts}/${pad(level, 2)}`;
 };
-const wmsUrl = (s, t, bbox, w, h, layer = s.layer, fmt = "jpeg") => `${EUM}/wms?service=WMS&version=1.3.0&request=GetMap&layers=${layer}&styles=` +
+const wmsUrl = (s, t, bbox, w, h, layer = s.layer, fmt = "jpeg") => `/eum/wms?service=WMS&version=1.3.0&request=GetMap&layers=${layer}&styles=` +
   `&crs=CRS:84&bbox=${bbox.join(",")}&width=${w}&height=${h}&format=image/${fmt}&time=${encodeURIComponent(new Date(t).toISOString())}`;
 // Adresses des fichiers qui composent une image de base, une image détail, une image France HD
 function baseUrls(s, t, level) {
