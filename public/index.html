@@ -102,6 +102,15 @@
     background: rgba(255,212,121,.18); color: #ffd479; }
   .stBadge.ok { background: rgba(61,220,132,.18); color: #3ddc84; }
   .stBadge:empty { display: none; }
+  .stInd { padding: 7px 10px; border: 1px solid var(--line); border-radius: 10px; margin-bottom: 6px; font-size: 11.5px; transition: background .3s, border-color .3s; }
+  .stInd b { display: block; font-weight: 600; margin-bottom: 2px; }
+  .stInd p { margin: 0; color: #c4ccd8; line-height: 1.4; }
+  .stInd p + p { margin-top: 4px; }
+  .stInd.hl { border-color: var(--accent); background: rgba(124,196,255,.13); animation: stPulse 1.2s ease-in-out 2; }
+  #stIndFr.hl { border-color: #ffd479; background: rgba(255,212,121,.12); }
+  @keyframes stPulse { 50% { box-shadow: 0 0 0 4px rgba(124,196,255,.25); } }
+  #hd, #hdFr { cursor: pointer; }
+  #hd:hover, #hdFr:hover { text-decoration: underline; }
   .stBar { height: 6px; border-radius: 3px; background: rgba(255,255,255,.1); overflow: hidden; margin: 4px 0 3px; }
   .stBar b { display: block; height: 100%; background: #3ddc84; width: 0; transition: width .4s; }
   .stBar.dev b { background: var(--accent); }
@@ -272,6 +281,9 @@
 <div id="store" class="glass">
   <h3>Stockage des images · transparence</h3>
   <div id="stVerdict"><i></i><div><b id="stTitle">…</b><span id="stSub"></span></div></div>
+  <h4>Les pourcentages en bas de l'écran</h4>
+  <div class="stInd" id="stIndFr"><b></b><p></p></div>
+  <div class="stInd" id="stIndHd"><b></b><p></p></div>
   <h4>Stock Cloudflare · France HD · 24 h <em class="stBadge" id="stCfBadge"></em></h4>
   <div class="stBar"><b id="stCfBar"></b></div>
   <div class="stNum" id="stCfNum">…</div>
