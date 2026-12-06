@@ -696,8 +696,26 @@ function pruneCache() {
     }
   }, 4000);
 }
+// Téléchargements en même temps, par serveur : EUMETSAT n'en accepte que 8 par visiteur (au-delà, il les retarde
+// d'une seconde chacun). Les images à afficher tout de suite passent avant la préparation de la vidéo.
+const HOST_MAX = { "view.eumetsat.int": 7 }, hostQ = new Map();
+function hostSlot(u, prio) {
+  const h = new URL(u).host, max = HOST_MAX[h] || 12;
+  let q = hostQ.get(h);
+  if (!q) hostQ.set(h, q = { n: 0, wait: [] });
+  if (q.n < max) { q.n++; return Promise.resolve(() => hostFree(q)); }
+  return new Promise(res => { const w = { prio, go: () => res(() => hostFree(q)) }; q.wait.push(w); slotOf.set(u, w); });
+}
+const slotOf = new Map();
+function hostFree(q) {
+  q.n--;
+  if (!q.wait.length) return;
+  let k = 0;
+  for (let i = 1; i < q.wait.length; i++) if (q.wait[i].prio < q.wait[k].prio) k = i;
+  q.n++; q.wait.splice(k, 1)[0].go();
+}
 // Contenu d'une image : depuis la réserve si elle y est, sinon téléchargée (une seule fois même si demandée deux fois)
-async function fetchBlob(url) {
+async function fetchBlob(url, prio = 0) {
   const u = absUrl(url);
   await cacheReady;
   if (imgCache && cachedUrls.has(u)) {
@@ -705,11 +723,16 @@ async function fetchBlob(url) {
     if (r) { const b = await r.blob(); if (b.type.startsWith("image/")) { fetchedUrls.add(u); return b; } }
     cachedUrls.delete(u);
   }
-  if (inflight.has(u)) return inflight.get(u);
+  if (inflight.has(u)) { const w = slotOf.get(u); if (w) w.prio = Math.min(w.prio, prio); return inflight.get(u); }
   const p = (async () => {
-    const r = await fetch(u);
-    if (!r.ok) throw new Error(r.status);
-    const b = await r.blob();
+    const free = await hostSlot(u, prio);
+    slotOf.delete(u);
+    let r, b;
+    try {
+      r = await fetch(u);
+      if (!r.ok) throw new Error(r.status);
+      b = await r.blob();
+    } finally { free(); }
     if (!b.type.startsWith("image/")) throw new Error("pas une image");
     // le serveur WMS renvoie l'image la plus récente quand l'heure demandée n'existe pas : on ne la garde pas
     if (imgCache && !/Default value/i.test(r.headers.get("warning") || ""))
@@ -1500,7 +1523,7 @@ const FR = (() => {
   const rect = [(a - x0) / (x1 - x0), (y1 - d) / (y1 - y0), (c - x0) / (x1 - x0), (y1 - b) / (y1 - y0)];
   const pxKm = Math.sqrt((c - a) * 111.32 * Math.cos((b + d) / 2 * DEG) / FR_W * (d - b) * 111.32 / FR_H);
   return { fr: true, key: "FR", rect, needRect: rect, bbox: FR_BBOX, w: FR_W, h: FR_H, pxKm, panR: MTG.panKm / pxKm,
-    density: FR_W / (rect[2] - rect[0]), imgs: new Map(), flows: new Map(), raw: new Map(), loading: 0, busy: false, on: false };
+    density: FR_W / (rect[2] - rect[0]), imgs: new Map(), flows: new Map(), raw: new Map(), loading: 0, busy: 0, on: false };
 })();
 
 // Téléchargement des fichiers bruts (couleur ~2 km, visible 500 m le jour, infrarouge 1 km la nuit)
@@ -1550,13 +1573,13 @@ function frTextures() {
   const want = frWanted();
   for (const [t, r] of FR.imgs) if (!want.has(t)) { if (r.tex) gl.deleteTexture(r.tex); FR.imgs.delete(t); }
   if (!want.size) { frFreeScratch(); return; }
-  if (FR.busy) return;
-  const next = [...want].filter(t => frRawOk(t) && !FR.imgs.has(t)).sort((a, b) => urgency(a) - urgency(b))[0];
-  if (next !== undefined) frProcess(next);
+  // deux images préparées à la fois : la décompression de l'une se fait pendant le calcul de l'autre
+  const next = [...want].filter(t => frRawOk(t) && !FR.imgs.has(t)).sort((a, b) => urgency(a) - urgency(b));
+  while (FR.busy < 2 && next.length) frProcess(next.shift());
 }
 async function frProcess(t) {
   const raw = FR.raw.get(t), rec = { t, tex: null, loading: true };
-  FR.imgs.set(t, rec); FR.busy = true;
+  FR.imgs.set(t, rec); FR.busy++;
   let bm = [];
   try {
     bm = await Promise.all([createImageBitmap(raw.geo), raw.pan && createImageBitmap(raw.pan), raw.ir && createImageBitmap(raw.ir)]);
@@ -1572,7 +1595,7 @@ async function frProcess(t) {
     rec.failed = (rec.failed || 0) + 1;
   } finally {
     bm.forEach(b => b && b.close());
-    rec.loading = false; FR.busy = false;
+    rec.loading = false; FR.busy--;
     frTextures(); updateLoaded();
   }
 }
@@ -2266,7 +2289,8 @@ function renderClock() {
   const waiting = state.playing && PREP.wait, pct = Math.floor(PREP.pct * 100);
   $("prep").classList.toggle("show", waiting);
   if (waiting) {
-    $("prepTxt").textContent = `Chargement de la vidéo des 24 h · ${pct} %`;
+    const e = Math.ceil(PREP.eta), eta = e > 0 && e < 3600 ? (e >= 60 ? `${Math.floor(e / 60)} min ${pad(e % 60, 2)}` : `${e} s`) : "";
+    $("prepTxt").innerHTML = `Chargement de la vidéo des 24&nbsp;h · <b>${pct} %</b>` + (eta ? `<br><small>lecture dans ${eta} environ</small>` : "");
     $("prepBar").style.width = pct + "%";
   }
   $("ago").textContent = waiting ? `préparation de la vidéo · ${pct} %` : state.buffering ? "chargement des images…" : live ? `dernière image reçue · prise il y a ${ago(t)}` : `il y a ${ago(t)}`;
@@ -2541,9 +2565,9 @@ let lastFrame = performance.now(), lastClock = 0, slow = 0, fast = 0, slowFor = 
    téléchargées dans la réserve de l'appareil, avec la progression affichée. La lecture démarre ensuite,
    et peut aller très vite sans jamais attendre ni montrer d'image floue. Si l'on zoome ou se déplace
    pendant la lecture, les nouvelles images sont préparées de la même façon. --- */
-const PREP_CONC = MOBILE ? 4 : 6;
-const PREP = { on: false, wait: false, key: "", list: [], byT: new Map(), fails: new Map(), busy: new Set(),
-  total: 0, done: 0, pct: 1, last: 0 };
+const PREP_CONC = MOBILE ? 8 : 12;
+const PREP = { on: false, wait: false, key: "", list: [], listT: [], byT: new Map(), fails: new Map(), busy: new Set(),
+  total: 0, done: 0, pct: 1, last: 0, hist: [], eta: -1, since: 0 };
 const prepDone = u => fetchedUrls.has(u) || cachedUrls.has(u) || (PREP.fails.get(u)?.n || 0) >= 3;
 function prepKey() {
   return [state.start, state.end, baseLevel(), FR.on, ...SATS.map(s => `${s.id}${s.err ? "x" : ""}${s.vis === false ? "h" : ""}${s.times.length}` +
@@ -2566,6 +2590,7 @@ function prepBuild() {
   // ordre : à partir de l'instant lu jusqu'au présent, puis le début des 24 h
   const from = state.t - 1200e3, times = [...byT.keys()].sort((a, b) => (a < from) - (b < from) || a - b);
   PREP.list = times.flatMap(t => byT.get(t));
+  PREP.listT = times.flatMap(t => byT.get(t).map(() => t));
 }
 function prepPump() {
   if (!PREP.on || !state.end) return;
@@ -2581,12 +2606,30 @@ function prepPump() {
   if (done > PREP.done || PREP.list.length !== PREP.total) PREP.last = now;
   PREP.total = PREP.list.length; PREP.done = done;
   PREP.pct = PREP.total ? done / PREP.total : 1;
-  // prête (ou plus aucun progrès depuis 40 s : une source en panne ne bloque pas la lecture indéfiniment)
-  if (PREP.wait && (done >= PREP.total || now - PREP.last > 40e3)) PREP.wait = false;
+  // Débit mesuré (fichiers par seconde, sur les 30 dernières secondes)
+  const H = PREP.hist;
+  if (!H.length || now - H[H.length - 1].at > 500) H.push({ at: now, done });
+  while (H.length > 2 && now - H[1].at > 30e3) H.shift();
+  const rate = H.length > 1 && now - H[0].at > 3000 ? (done - H[0].done) / ((now - H[0].at) / 1000) : 0;
+  // Attente nécessaire pour que la lecture, une fois lancée, ne rattrape jamais le téléchargement
+  // (avec une marge : on suppose le débit 30 % plus faible que mesuré)
+  let missing = 0, wait = 0;
+  const v = state.speed * 60e3;
+  for (let i = 0; i < PREP.list.length; i++) {
+    if (prepDone(PREP.list[i])) continue;
+    missing++;
+    const t = PREP.listT[i];
+    if (t < state.t - 1200e3) continue;                // début des 24 h : la lecture s'arrête au présent
+    const playAt = Math.max(0, t - state.t) / v;
+    wait = Math.max(wait, rate > 0 ? (missing - 0.7 * rate * playAt) / rate : Infinity);
+  }
+  PREP.eta = done >= PREP.total ? 0 : rate > 0 && now - PREP.since > 8000 ? wait : -1;
+  // prête : tout est là, ou le reste arrivera à temps ; ou plus aucun progrès depuis 40 s (source en panne)
+  if (PREP.wait && (done >= PREP.total || (PREP.eta >= 0 && PREP.eta <= 0) || now - PREP.last > 40e3)) PREP.wait = false;
   for (const u of todo) {
     if (PREP.busy.size >= PREP_CONC) break;
     PREP.busy.add(u);
-    fetchBlob(u).catch(() => {
+    fetchBlob(u, 1).catch(() => {
       const f = PREP.fails.get(u) || { n: 0 };
       f.n++; f.at = performance.now() + 15e3; PREP.fails.set(u, f);
     }).finally(() => { PREP.busy.delete(u); prepPump(); updateLoaded(); });
@@ -2594,7 +2637,7 @@ function prepPump() {
   if (!prepPump.timer && done < PREP.total) prepPump.timer = setTimeout(() => { prepPump.timer = null; prepPump(); }, 3000);
 }
 function prepStart() {
-  PREP.on = true; PREP.key = ""; PREP.last = performance.now();
+  PREP.on = true; PREP.key = ""; PREP.last = PREP.since = performance.now(); PREP.hist = [];
   prepPump();
   PREP.wait = PREP.pct < 1;
   updateLoaded();
@@ -2635,12 +2678,12 @@ function playbackRate(dt) {
   const span = state.speed * 60e3;                       // temps des images parcouru en 1 seconde
   const full = readyAhead(true) / span;                  // secondes de lecture prêtes, netteté comprise
   let ahead = full;
+  // à grande vitesse, la fenêtre d'images gardées en mémoire couvre moins de secondes : on se contente de moins d'avance
+  const need = Math.min(2, Math.max(0.3, (PROFILE.window - 3) * 600e3 / span * 0.5));
   // la netteté passe avant tout : on ne montre jamais une étape sans son image détaillée ; si elle tarde
   // (connexion lente), la lecture ralentit puis attend, au lieu d'afficher une image floue
   if (full < Math.min(0.6, need)) slowFor += dt; else slowFor = 0;
   if (slowFor > 45) ahead = readyAhead(false) / span;    // source en panne : on finit par avancer quand même
-  // à grande vitesse, la fenêtre d'images gardées en mémoire couvre moins de secondes : on se contente de moins d'avance
-  const need = Math.min(2, Math.max(0.3, (PROFILE.window - 3) * 600e3 / span * 0.5));
   const target = clamp((ahead - 0.15) / need, 0, 1);
   state.rate += (target - state.rate) * Math.min(1, dt * (target < state.rate ? 6 : 1.5));
   if (target === 0 && state.rate < 0.02) state.rate = 0;
