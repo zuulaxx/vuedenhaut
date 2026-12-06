@@ -2,12 +2,16 @@
 // EUMETSAT met 2 à 4 s à fabriquer chaque image et n'en accepte que 8 à la fois par visiteur : en gardant
 // les images en cache dans le réseau Cloudflare, chaque image n'est fabriquée qu'une fois pour tous les visiteurs.
 // Seules les images horodatées (qui ne changent jamais) passent par ici, avec des paramètres vérifiés.
+// Images France HD : le collecteur (collector/) les enregistre à l'avance dans Cloudflare KV (lien FRKV) ;
+// elles sont alors servies tout de suite, sans attendre EUMETSAT.
+
+import { canonicalQs, isFrQuery } from "../../shared/france.js";
 
 const UPSTREAM = "https://view.eumetsat.int/geoserver/wms";
 const LAYER = /^[a-z0-9_]+:[a-z0-9_]+$/;
 const NUM = /^-?\d+(\.\d+)?$/;
 
-export async function onRequestGet({ request, waitUntil }) {
+export async function onRequestGet({ request, env, waitUntil }) {
   const q = new URL(request.url).searchParams;
   const layers = q.get("layers") || "", fmt = q.get("format") || "", time = q.get("time") || "";
   const bbox = (q.get("bbox") || "").split(","), w = +q.get("width"), h = +q.get("height");
@@ -17,12 +21,24 @@ export async function onRequestGet({ request, waitUntil }) {
     return new Response("Requête refusée", { status: 400 });
 
   // adresse reconstruite à partir des seuls paramètres vérifiés (même ordre pour tous : une seule entrée de cache)
-  const qs = `service=WMS&version=1.3.0&request=GetMap&layers=${layers}&styles=&crs=CRS:84&bbox=${bbox.join(",")}` +
-    `&width=${w}&height=${h}&format=${fmt}&time=${encodeURIComponent(time)}`;
+  const qs = canonicalQs(layers, bbox.join(","), w, h, fmt, time);
   const cache = caches.default;
   const key = new Request(new URL(request.url).origin + "/eum/wms?" + qs);
   const hit = await cache.match(key);
   if (hit) return hit;
+
+  // image France déjà enregistrée par le collecteur
+  if (env.FRKV && isFrQuery(layers, bbox.join(","))) {
+    try {
+      const kv = await env.FRKV.get(qs, { type: "arrayBuffer", cacheTtl: 86400 });
+      if (kv) {
+        const res = new Response(kv, { headers: { "Content-Type": fmt, "Access-Control-Allow-Origin": "*",
+          "Cache-Control": "public, max-age=604800, immutable", "X-Source": "kv" } });
+        waitUntil(cache.put(key, res.clone()).catch(() => {}));
+        return res;
+      }
+    } catch (e) { /* KV indisponible : on passe par EUMETSAT */ }
+  }
 
   let up;
   try {
