@@ -211,7 +211,7 @@
   <div id="fresh">Connexion aux satellites…</div>
   <div id="next"></div>
 </div>
-<div id="attrib">Relief du sol : Sentinel-2 cloudless – s2maps.eu, EOX IT Services GmbH (données Copernicus Sentinel modifiées, 2023)</div>
+<div id="attrib"></div>
 <div id="photoNote" class="glass">Photo aérienne IGN (fixe, pas en direct) · nuages en direct par-dessus</div>
 
 <div id="tools" class="glass">
@@ -220,9 +220,9 @@
     <button class="btn" data-mode="flat">Carte</button>
   </div>
   <div class="sep"></div>
-  <button class="btn on" id="bBorders" title="Frontières">
+  <button class="btn" id="bBorders" title="Frontières">
     <svg viewBox="0 0 16 16"><path d="M2 4l4-2 4 2 4-2v10l-4 2-4-2-4 2zM6 2v10M10 4v10"/></svg><span class="lbl">Frontières</span></button>
-  <button class="btn on" id="bIss" title="Station spatiale internationale">
+  <button class="btn" id="bIss" title="Station spatiale internationale">
     <svg viewBox="0 0 16 16"><path d="M6 6l4 4M5 7l-3 3 4 4 3-3M11 9l3-3-4-4-3 3"/></svg><span class="lbl">ISS</span></button>
   <button class="btn" id="bSats" title="Satellites">
     <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="2"/><path d="M3.5 3.5a6.4 6.4 0 000 9M12.5 3.5a6.4 6.4 0 010 9"/></svg><span class="lbl">Satellites</span></button>
@@ -267,37 +267,26 @@
     <h2>Comment ça marche</h2>
     <p>Le globe est recomposé en direct à partir des images de <b>cinq satellites météo géostationnaires</b>, fixes à
       36 000 km au-dessus de l'équateur. Chacun photographie tout son côté de la Terre toutes les <b>10 minutes</b>
-      (15 min pour Meteosat-9). Le site reprojette chaque image sur le globe, les fond les unes dans les autres là où
-      elles se recouvrent, et passe en fondu d'une image à la suivante : on obtient une vidéo continue des nuages.</p>
+      (15 min pour Meteosat-9). Le site reprojette chaque image sur le globe et les raccorde là où elles se recouvrent.
+      <b>Rien n'est inventé</b> : la vidéo passe d'une vraie image à la suivante, comme un timelapse, sans image
+      intermédiaire calculée, sans décor ajouté et sans retouche des couleurs.</p>
     <p><b>Netteté :</b> quand on zoome, le site télécharge uniquement la zone visible, dans la meilleure résolution
       disponible : environ 1 km par pixel le jour, et <b>500 m au-dessus de l'Europe et de l'Afrique</b>. Pour
       Meteosat-12, le site combine en direct l'image couleur (2 km) avec l'image noir et blanc à 500 m prise au
       même instant : les couleurs de l'une, la finesse de l'autre. L'indicateur « Netteté » montre le chargement.
-      <b>La nuit</b>, les satellites ne voient les nuages qu'en infrarouge, à 2 km par pixel au mieux : en zoomant très
-      fort de nuit, l'image reste donc plus douce.</p>
-    <p><b>France en très haute définition :</b> au-dessus de la France (métropole, Corse et outre-mer), on peut zoomer
-      bien plus loin que ce que voient les satellites météo, jusqu'à environ 20 cm par pixel : maisons, routes, voitures.
-      Le site passe alors en douceur aux <b>photos aériennes de l'IGN</b>. Ces photos sont fixes (prises lors des
-      dernières campagnes aériennes, pas en direct) ; les nuages en direct restent par-dessus jusqu'à un zoom
-      d'environ 25 m par pixel, puis s'effacent pour laisser voir le détail. Aucun satellite au monde ne filme
-      en continu au niveau des maisons.</p>
+      Le zoom s'arrête à la finesse du satellite : au-delà, il n'y a plus rien de vrai à montrer.</p>
     <p><b>Direct et 24 h :</b> le site garde les 24 dernières heures. Le bouton <b>Direct</b> affiche la dernière
       image reçue et la remplace dès qu'une nouvelle arrive ; le bouton lecture rejoue les 24 h, et la barre permet
       d'aller à n'importe quel instant.</p>
-    <p><b>Relief du sol :</b> quand on zoome plus loin que ce que voit le satellite, les détails fins du sol
-      (côtes, rivières, champs, villes) viennent de photos fixes en haute définition : photos aériennes de l'IGN en
-      France, mosaïque Sentinel-2 sans nuages ailleurs. Ils sont reportés sur l'image satellite du moment, qui garde
-      sa lumière, ses couleurs et ses nuages en direct. La nuit, ce relief n'est pas utilisé.</p>
-    <p><b>Nuit :</b> au-dessus de l'Europe et de l'Afrique, les nuages de nuit sont affinés avec l'infrarouge de
-      Meteosat-12 à 1 km, et le bruit de l'image de nuit est lissé.</p>
+    <p><b>La nuit :</b> les satellites météo ne captent pas la lumière la nuit, ni celle des villes. Les nuages ne se
+      voient alors qu'en <b>infrarouge</b> (leur chaleur : plus un nuage est haut et froid, plus il est clair), en gris
+      sur un sol noir, à 1 km par pixel au mieux. Les images couleur toutes faites des agences ajoutent la nuit un fond
+      fixe de lumières des villes (une moyenne sur un an, qui ne s'éteint jamais) : le site ne l'utilise pas. La limite
+      entre le jour et la nuit suit la position réelle du soleil à l'heure de chaque image.</p>
     <p><b>Prochaine image :</b> le compte à rebours en haut indique quand le satellite de la zone regardée devrait
       publier sa prochaine image. Il se base sur le délai mesuré de chaque satellite (environ 20 min pour
       Meteosat-12 et les GOES, 35 min pour Himawari-9 et Meteosat-9) et ne repart que lorsqu'une image arrive
       vraiment.</p>
-    <p><b>Animation fluide :</b> les satellites prennent une image toutes les 10 minutes. Entre deux images, le site
-      mesure le déplacement des nuages et les fait glisser, au lieu de simplement fondre une image dans l'autre :
-      le mouvement reste net, comme dans une vidéo. Seuls les nuages glissent : le sol, les côtes et les frontières
-      restent fixes.</p>
     <p><b>Pourquoi pas zéro minute de retard ?</b> Un satellite met lui-même 10 minutes à balayer la Terre, puis
       l'image doit être reçue au sol, calibrée et colorisée. Délais les plus courts accessibles publiquement
       (comptés depuis le début de la prise de vue) :</p>
@@ -308,16 +297,15 @@
       <tr><td>Himawari-9 — Asie, Océanie</td><td>30 à 40 min</td></tr>
       <tr><td>Meteosat-9 — océan Indien</td><td>40 à 55 min</td></tr>
     </table>
-    <p><b>Couleurs :</b> rendu « GeoColor » partout (couleurs réelles le jour ; la nuit, nuages en infrarouge et
-      lumières des villes). Vers les pôles (au-delà d'environ 65° de latitude), aucun satellite géostationnaire ne voit
-      bien : le fond est une image fixe de la NASA (Blue Marble), assombrie la nuit.</p>
+    <p><b>Couleurs :</b> le jour, couleurs réelles (« True Colour » d'EUMETSAT pour Meteosat-12, partie de jour du
+      « GeoColor » du CIRA pour les autres). Pour Meteosat-12, la finesse de l'image noir et blanc à 500 m, prise au
+      même instant, est reportée sur l'image couleur à 2 km. Vers les pôles (au-delà d'environ 70° de latitude), aucun
+      satellite géostationnaire ne voit : la Terre y reste noire.</p>
     <p><b>Images abîmées :</b> il arrive qu'un satellite perde une partie de ses données (bandes de couleur). Le site
       analyse chaque image à son arrivée et écarte celles qui sont abîmées.</p>
     <p><b>ISS :</b> la Station spatiale internationale (trait pointillé) fait le tour de la Terre en 92 min.</p>
     <p><small>Sources : CIRA / RAMMB SLIDER (GOES-18, GOES-19, Himawari-9, Meteosat-9), EUMETSAT (Meteosat-12),
-      NASA GIBS (Blue Marble), IGN – Géoplateforme (photos aériennes de la France, licence ouverte Etalab),
-      Sentinel-2 cloudless – s2maps.eu par EOX IT Services GmbH (relief du sol hors de France, données Copernicus
-      Sentinel modifiées 2023, licence CC BY-NC-SA 4.0), Natural Earth (frontières), wheretheiss.at (ISS).<br>
+      NASA GIBS (photos du jour MODIS et VIIRS), Natural Earth (frontières), wheretheiss.at (ISS).<br>
       Ordinateur : glisser pour tourner, molette ou double-clic pour zoomer, espace = lecture/pause.<br>
       Tablette et téléphone : un doigt pour tourner, deux doigts pour zoomer, double tape pour zoomer.</small></p>
   </div>

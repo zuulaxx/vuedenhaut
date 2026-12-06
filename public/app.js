@@ -13,6 +13,8 @@ const BASE_URL = "https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi?SERV
   "&LAYERS=BlueMarble_NextGeneration&SRS=EPSG:4326&BBOX=-180,-90,180,90&WIDTH=4096&HEIGHT=2048&FORMAT=image/jpeg";
 const FOV = 32 * DEG, TAN_HALF = Math.tan(FOV / 2);
 const MAX_SCALE = 9000;        // zoom max (px par radian au sol) : au-delà, plus aucun détail dans les images
+const FR_MAX_K = 20000;        // France : images à 500 m (~1 pixel satellite pour 2 pixels d'écran au zoom max)
+const inFrance = (lat, lon) => lon >= -5.6 * DEG && lon <= 10 * DEG && lat >= 41.2 * DEG && lat <= 51.3 * DEG;
 const POLL_MS = 60e3;          // recherche de nouvelles images
 const C0 = 0.309, POW = 4, WB = 2e-4;   // mélange des satellites (identique au shader)
 const FG = 32;                 // finesse de la grille de mouvement des nuages (cases par côté de l'image)
@@ -45,15 +47,16 @@ const streaming = () => state.hours > 3;
 // Valeurs vérifiées en superposant les côtes : moins de 2 km d'écart.
 const SATS = [
   { id: "goes18", name: "GOES-18", region: "Pacifique Est", lon: -137.0, kind: "slider", key: "goes-18",
-    tile: 678, ifov: 0.303744 / 678, H: 42164.16, sweepX: true, cadence: 10, maxLevel: 4 },
+    tile: 678, ifov: 0.303744 / 678, H: 42164.16, sweepX: true, cadence: 10, maxLevel: 4, irProd: "band_13", irMax: 3, irLvl: [0.25, 0.78] },
   { id: "goes19", name: "GOES-19", region: "Amériques · Atlantique", lon: -75.0, kind: "slider", key: "goes-19",
-    tile: 678, ifov: 0.303744 / 678, H: 42164.16, sweepX: true, cadence: 10, maxLevel: 4 },
-  { id: "mtg", name: "Meteosat-12", region: "Europe · Afrique", lon: 0, kind: "wms", layer: "mtg_fd:rgb_geocolour",
-    bbox: [-80, -81, 80, 81], cadence: 10, maxPx: 32000, pan: "mtg_fd:vis06_hrfi", ir: "mtg_fd:ir105_hrfi", panKm: 2 },
+    tile: 678, ifov: 0.303744 / 678, H: 42164.16, sweepX: true, cadence: 10, maxLevel: 4, irProd: "band_13", irMax: 3, irLvl: [0.25, 0.78] },
+  // Meteosat-12 : « vraies couleurs » d'EUMETSAT (ce que verrait un œil humain depuis l'espace, noir la nuit)
+  { id: "mtg", name: "Meteosat-12", region: "Europe · Afrique", lon: 0, kind: "wms", layer: "mtg_fd:rgb_truecolour",
+    bbox: [-80, -81, 80, 81], cadence: 10, maxPx: 32000, pan: "mtg_fd:vis06_hrfi", ir: "mtg_fd:ir105_hrfi", panKm: 2, irLvl: [0.15, 0.9] },
   { id: "msg9", name: "Meteosat-9", region: "Océan Indien", lon: 45.5, kind: "slider", key: "meteosat-9",
-    tile: 464, ifov: 8 * 65536 / 13642337 * DEG, H: 42171.2, sweepX: false, cadence: 15, maxLevel: 3 },
+    tile: 464, ifov: 8 * 65536 / 13642337 * DEG, H: 42171.2, sweepX: false, cadence: 15, maxLevel: 3, irProd: "band_09", irMax: 3, irLvl: [0.15, 0.97] },
   { id: "hima", name: "Himawari-9", region: "Asie · Océanie", lon: 140.69, kind: "slider", key: "himawari",
-    tile: 688, ifov: 11000 / 688 * 65536 / 40932549 * DEG, H: 42171.7, sweepX: false, cadence: 10, maxLevel: 4 },
+    tile: 688, ifov: 11000 / 688 * 65536 / 40932549 * DEG, H: 42171.7, sweepX: false, cadence: 10, maxLevel: 4, irProd: "band_13", irMax: 3, irLvl: [0.25, 0.78] },
 ];
 SATS.forEach((s, i) => Object.assign(s, { idx: i, times: [], tsStr: new Map(), imgs: new Map(), flows: new Map(), flowShown: null,
   err: null, det: null, detNext: null }));
@@ -61,7 +64,7 @@ SATS.forEach((s, i) => Object.assign(s, { idx: i, times: [], tsStr: new Map(), i
 const state = {
   hours: 24, speed: 24,           // toujours 24 h d'images ; minutes de données par seconde réelle
   playing: true, live: false, t: 0, start: 0, end: 0, rate: 0, buffering: false,
-  borders: true, iss: true, active: null, detSats: [], detSlots: [],
+  borders: false, iss: false, active: null, detSats: [], detSlots: [],
 };
 const view = { mode: "globe", lat: 46.6 * DEG, lon: 2.5 * DEG, alt: 2.6, k: 0, W: 0, H: 0, dpr: 1, scale: 1, auto: false };
 let dirty = true, overlayDirty = true;
@@ -181,32 +184,25 @@ void addSat(int i, sampler2D ta, sampler2D tb, float lat, float lon, inout vec3 
   ws += w;
 }
 
-vec3 background(vec2 fc){
-  vec2 q = fc / uRes - 0.5;
-  vec3 c = mix(vec3(0.016, 0.024, 0.05), vec3(0.004, 0.006, 0.012), length(q) * 1.4);
-  float h = fract(sin(dot(floor(fc / 2.0), vec2(12.9898, 78.233))) * 43758.5453);
-  return c + step(0.9985, h) * 0.5 * h;   // étoiles
-}
+vec3 background(vec2 fc){ return vec3(0.0); }   // l'espace : noir (pas d'étoiles ajoutées)
 
 void main(){
   vec2 fc = gl_FragCoord.xy;
   vec2 ndc = fc / uRes * 2.0 - 1.0;
-  vec3 p; float lat, lon, rim = 0.0;
+  vec3 p; float lat, lon;
 
   if (uMode == 0) {
     vec3 C = uN * uD;
     vec3 d = normalize(-uN + ndc.x * uTan * (uRes.x / uRes.y) * uE + ndc.y * uTan * uU);
     float b = dot(C, d), c = dot(C, C) - 1.0, disc = b * b - c;
     if (disc < 0.0) {
-      float dist = sqrt(max(dot(C, C) - b * b, 0.0));
-      float glow = b < 0.0 ? exp(-(dist - 1.0) * 28.0) : 0.0;
-      o = vec4(background(fc) + vec3(0.30, 0.55, 1.0) * glow * 0.55, 1.0);
+      o = vec4(background(fc), 1.0);
       return;
     }
     p = C + (-b - sqrt(disc)) * d;
     lat = asin(clamp(p.z, -1.0, 1.0));
     lon = atan(p.y, p.x);
-    rim = pow(1.0 - max(dot(p, -d), 0.0), 3.0);
+
   } else {
     vec2 px = fc - 0.5 * uRes;
     lon = wrapPi(uLonC + px.x / uK);
@@ -215,10 +211,7 @@ void main(){
     p = vec3(cos(lat) * cos(lon), cos(lat) * sin(lon), sin(lat));
   }
 
-  vec3 base = vec3(0.02, 0.04, 0.08);
-  if (uBaseOk > 0.5) base = texture(uBase, vec2((lon + PI) / (2.0 * PI), (0.5 * PI - lat) / PI)).rgb;
-  float day = smoothstep(-0.08, 0.12, dot(p, uSun));
-  base = mix(base * vec3(0.07, 0.09, 0.14), base * 0.92, day);
+  vec3 base = vec3(0.0);     // là où aucun satellite ne voit (pôles) : noir, pas d'image inventée
 
   vec3 acc = vec3(0.0); float ws = 0.0;
   addSat(0, t0a, t0b, lat, lon, acc, ws);
@@ -227,7 +220,6 @@ void main(){
   addSat(3, t3a, t3b, lat, lon, acc, ws);
   addSat(4, t4a, t4b, lat, lon, acc, ws);
   vec3 col = (acc + ${WB} * base) / (ws + ${WB});
-  col = mix(col, vec3(0.42, 0.62, 1.0), rim * 0.35);
   o = vec4(col, 1.0);
 }`;
 
@@ -288,10 +280,6 @@ void main(){
           + texture(uTex, vUv + rr * 0.7071).rgb + texture(uTex, vUv - rr * 0.7071).rgb
           + texture(uTex, vUv + vec2(rr.x, -rr.y) * 0.7071).rgb + texture(uTex, vUv + vec2(-rr.x, rr.y) * 0.7071).rgb;
   c = clamp(c + (c - n * 0.25) * uAmt + (c - n2 * 0.125) * uRing.y, 0.0, 1.0);
-  // étalonnage « caméra » : un peu plus de couleur et de profondeur, sans écraser les blancs
-  float lu = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  c = clamp(mix(vec3(lu), c, 1.15), 0.0, 1.0);
-  c = pow(c, vec3(1.1));
   if (uOF.x > 0.0 || uOF.z > 0.0) {
     vec3 P; float lat, lon;
     if (where(P, lat, lon)) {
@@ -489,7 +477,7 @@ function clampView() {
     view.alt = clamp(view.alt, (view.H / 2) / (TAN_HALF * MAX_SCALE), Math.max(7, fitAlt() * 1.4));
   } else {
     view.k = clamp(view.k, kMin(), PH.cur && inPhotoBox(view.lat, view.lon) ? 256 * 2 ** (PH.cur.tms + 1) / (2 * Math.PI)
-      : inOrtho(view.lat, view.lon) ? ORTHO_MAX_K : MAX_SCALE);
+      : inFrance(view.lat, view.lon) ? FR_MAX_K : MAX_SCALE);
     const lim = Math.PI - (view.H / 2) / view.k;
     view.lat = imerc(clamp(merc(view.lat), -lim, lim));
   }
@@ -698,9 +686,9 @@ function pruneCache() {
 }
 // Téléchargements en même temps, par serveur : EUMETSAT n'en accepte que 8 par visiteur (au-delà, il les retarde
 // d'une seconde chacun). Les images à afficher tout de suite passent avant la préparation de la vidéo.
-const HOST_MAX = { "view.eumetsat.int": 7 }, hostQ = new Map();
+const HOST_MAX = { "view.eumetsat.int": 7, eum: 8 }, hostQ = new Map();
 function hostSlot(u, prio) {
-  const h = new URL(u).host, max = HOST_MAX[h] || 12;
+  const U = new URL(u), h = U.pathname.startsWith("/eum/") ? "eum" : U.host, max = HOST_MAX[h] || 12;
   let q = hostQ.get(h);
   if (!q) hostQ.set(h, q = { n: 0, wait: [] });
   if (q.n < max) { q.n++; return Promise.resolve(() => hostFree(q)); }
@@ -746,30 +734,53 @@ async function fetchBlob(url, prio = 0) {
 }
 async function fetchBitmap(url) { return createImageBitmap(await fetchBlob(url)); }
 setInterval(pruneCache, 3600e3);
-const sliderDir = (s, t, level) => {
+const sliderDir = (s, t, level, prod = "geocolor") => {
   const ts = s.tsStr.get(t);
-  return `/slider/imagery/${ts.slice(0, 4)}/${ts.slice(4, 6)}/${ts.slice(6, 8)}/${s.key}---full_disk/geocolor/${ts}/${pad(level, 2)}`;
+  return `/slider/imagery/${ts.slice(0, 4)}/${ts.slice(4, 6)}/${ts.slice(6, 8)}/${s.key}---full_disk/${prod}/${ts}/${pad(level, 2)}`;
 };
+// Zone infrarouge correspondant à une zone de l'image couleur [x0, x0+cw) x [y0, y0+ch) (pixels du niveau `level`) :
+// l'infrarouge n'existe qu'à 2 km (niveau 3 au plus), on prend les tuiles qui la couvrent au niveau disponible
+function irPlan(s, t, level, x0, y0, cw, ch) {
+  const li = Math.min(level, s.irMax), k = 2 ** (li - level), T = s.tile;
+  const rx0 = Math.floor(x0 * k), ry0 = Math.floor(y0 * k), rx1 = Math.ceil((x0 + cw) * k), ry1 = Math.ceil((y0 + ch) * k);
+  const dir = sliderDir(s, t, li, s.irProd), tiles = [];
+  for (let r = Math.floor(ry0 / T); r <= Math.floor((ry1 - 1) / T); r++) for (let c = Math.floor(rx0 / T); c <= Math.floor((rx1 - 1) / T); c++) {
+    const ix0 = Math.max(c * T, rx0), ix1 = Math.min((c + 1) * T, rx1), iy0 = Math.max(r * T, ry0), iy1 = Math.min((r + 1) * T, ry1);
+    if (ix1 > ix0 && iy1 > iy0) tiles.push({ url: `${dir}/${pad(r, 3)}_${pad(c, 3)}.png`, sx: ix0 - c * T, sy: iy0 - r * T, w: ix1 - ix0, h: iy1 - iy0, dx: ix0 - rx0, dy: iy0 - ry0 });
+  }
+  const W = rx1 - rx0, H = ry1 - ry0;
+  return { tiles, w: W, h: H, map: [cw * k / W, ch * k / H, (x0 * k - rx0) / W, (y0 * k - ry0) / H] };
+}
+// Image infrarouge d'une zone (texture), ou null si elle manque
+async function irTexture(plan) {
+  const pieces = (await Promise.all(plan.tiles.map(p => fetchBlob(p.url).then(b => createImageBitmap(b, p.sx, p.sy, p.w, p.h))
+    .then(b => ({ b, p }), () => null)))).filter(Boolean);
+  if (!pieces.length) return null;
+  const tex = gfTex(plan.w, plan.h, gl.RGBA8);
+  for (const { b, p } of pieces) { gl.texSubImage2D(gl.TEXTURE_2D, 0, p.dx, p.dy, gl.RGBA, gl.UNSIGNED_BYTE, b); b.close(); }
+  return tex;
+}
 const wmsUrl = (s, t, bbox, w, h, layer = s.layer, fmt = "jpeg") => `/eum/wms?service=WMS&version=1.3.0&request=GetMap&layers=${layer}&styles=` +
   `&crs=CRS:84&bbox=${bbox.join(",")}&width=${w}&height=${h}&format=image/${fmt}&time=${encodeURIComponent(new Date(t).toISOString())}`;
 // Adresses des fichiers qui composent une image de base, une image détail, une image France HD
 function baseUrls(s, t, level) {
-  if (s.kind === "wms") return [wmsUrl(s, t, s.bbox, 800 << level, 810 << level)];
+  if (s.kind === "wms") return [wmsUrl(s, t, s.bbox, 800 << level, 810 << level), wmsUrl(s, t, s.bbox, 800 << level, 810 << level, s.ir, "png")];
   const n = 1 << level, dir = sliderDir(s, t, level), out = [];
   for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) out.push(`${dir}/${pad(r, 3)}_${pad(c, 3)}.png`);
-  return out;
+  return out.concat(irPlan(s, t, level, 0, 0, s.tile << level, s.tile << level).tiles.map(p => p.url));
 }
 function detailUrls(s, d, t) {
   if (s.kind === "wms") {
     const fine = s.pan && d.panR >= 1.4, [sLo, sHi] = sunRange(d.bbox, t);
     const pxKm = s.panKm / d.panR, sz = km => { const f = fine ? Math.min(1, pxKm / km) : 1; return [Math.max(8, Math.round(d.w * f)), Math.max(8, Math.round(d.h * f))]; };
+    // l'infrarouge sert dès qu'une partie de la zone est dans la nuit (c'est la seule image des nuages la nuit)
     return [wmsUrl(s, t, d.bbox, ...sz(1.6)),
       fine && sHi > 0.02 ? wmsUrl(s, t, d.bbox, ...sz(0.45), s.pan) : null,
-      fine && sLo < 0.2 ? wmsUrl(s, t, d.bbox, ...sz(0.9), s.ir, "png") : null];
+      sLo < 0.2 ? wmsUrl(s, t, d.bbox, ...(fine ? sz(0.9) : [d.w, d.h]), s.ir, "png") : null];
   }
   const dir = sliderDir(s, t, d.level), out = [];
   for (let r = d.r0; r <= d.r1; r++) for (let c = d.c0; c <= d.c1; c++) out.push(`${dir}/${pad(r, 3)}_${pad(c, 3)}.png`);
-  return out;
+  return out.concat(irPlan(s, t, d.level, d.x0, d.y0, d.cw, d.ch).tiles.map(p => p.url));
 }
 function frUrls(t) {
   const sz = km => { const f = Math.min(1, FR.pxKm / km); return [Math.max(8, Math.round(FR.w * f)), Math.max(8, Math.round(FR.h * f))]; };
@@ -973,6 +984,7 @@ const imageKm = s => s.kind === "wms" ? (s.bbox[2] - s.bbox[0]) * 111 : s.tile *
 
 // Prépare le mouvement de chaque paire d'images successives déjà chargées
 function queueFlowsIn(map, recs, p, km, sx, sy) {
+  return;      // aucune image intermédiaire inventée : le mouvement des nuages n'est plus calculé
   if (!flowWorker) return;
   const list = recs.filter(r => r.tex && r.lum).sort((x, y) => x.t - y.t);
   const keep = new Set();
@@ -1112,6 +1124,7 @@ function sunRange(bbox, t) {
 
 // parts : morceaux d'image avec leur place en fraction de l'image entière (fw x fh pixels)
 function luminanceAsync(parts, fw, fh) {
+  return Promise.resolve(null);       // ne servait qu'à mesurer le mouvement des nuages
   const k = Math.min(1, LUM_MAX / Math.max(fw, fh)), w = Math.round(fw * k), h = Math.round(fh * k);
   if (!lumWorker) return Promise.resolve(luminance(parts, fw, fh));
   const geo = parts.map(p => {
@@ -1136,13 +1149,14 @@ async function loadBase(s, img, level) {
       const [w, h] = [800 << level, 810 << level];
       const bmp = await fetchBitmap(baseUrls(s, img.t, level)[0]);
       if (!img.checked && looksBroken(s, [{ b: bmp, x: 0, y: 0, w: 1, h: 1 }])) { bmp.close(); throw new Error("abîmée"); }
-      lumP = luminanceAsync([{ b: bmp, x: 0, y: 0, w: 1, h: 1 }], w, h);
+      const irB = await fetchBitmap(baseUrls(s, img.t, level)[1]).catch(() => null);
       await uploadSlot();
       tex = makeTexture(w, h);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
-      gl.generateMipmap(gl.TEXTURE_2D);
-      img.lum = await lumP;
       bmp.close();
+      const irT = irB && gfTex(0, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, irB, false);
+      if (irB) irB.close();
+      tex = nightMix(tex, w, h, irT, [1, 1, 0, 0], s, [0, 0, 1, 1], img.t);
     } else {
       const n = 1 << level, dir = sliderDir(s, img.t, level), jobs = [];
       for (let r = 0; r < n; r++) for (let c = 0; c < n; c++)
@@ -1150,13 +1164,13 @@ async function loadBase(s, img, level) {
       const tiles = await Promise.all(jobs);
       const parts = tiles.map(({ b, r, c }) => ({ b, x: c / n, y: r / n, w: 1 / n, h: 1 / n }));
       if (!img.checked && looksBroken(s, parts)) { tiles.forEach(t => t.b.close()); throw new Error("abîmée"); }
-      lumP = luminanceAsync(parts, s.tile * n, s.tile * n);
+      const plan = irPlan(s, img.t, level, 0, 0, s.tile * n, s.tile * n);
+      await Promise.all(plan.tiles.map(p => fetchBlob(p.url).catch(() => null)));     // infrarouge en réserve
       await uploadSlot();
       tex = makeTexture(s.tile * n, s.tile * n);
       for (const { b, r, c } of tiles) gl.texSubImage2D(gl.TEXTURE_2D, 0, c * s.tile, r * s.tile, gl.RGBA, gl.UNSIGNED_BYTE, b);
-      gl.generateMipmap(gl.TEXTURE_2D);
-      img.lum = await lumP;
       tiles.forEach(t => t.b.close());
+      tex = nightMix(tex, s.tile * n, s.tile * n, await irTexture(plan), plan.map, s, [0, 0, 1, 1], img.t);
     }
     img.checked = true;
     if (s.imgs.get(img.t) === img) {
@@ -1179,15 +1193,18 @@ async function loadBase(s, img, level) {
 async function loadDetail(s, d, t) {
   const rec = { t, tex: null, loading: true };
   d.imgs.set(t, rec); loads++;
+  let irKeep = null;
   try {
     let tex, lumP, pieces;
     if (s.kind === "wms") {
       // image couleur (~2 km) + images prises au même instant : visible à 500 m (jour), infrarouge à 1 km (nuit)
       // chaque image est demandée à sa vraie finesse (le serveur agrandit en gros carrés) puis agrandie en douceur ici
       const [uGeo, uPan, uIr] = detailUrls(s, d, t);
+      const fine = s.pan && d.panR >= 1.4;
       const [geo, pan, ir] = await Promise.all([fetchBitmap(uGeo),
         uPan ? fetchBitmap(uPan).catch(() => null) : null, uIr ? fetchBitmap(uIr).catch(() => null) : null]);
-      let bmp = pan || ir ? await panSharpen(geo, pan, ir, d.panR, d.w, d.h) : geo;
+      irKeep = ir && fine ? await createImageBitmap(ir) : ir;      // l'affinage consomme sa copie
+      let bmp = pan || (ir && fine) ? await panSharpen(geo, pan, fine ? ir : null, d.panR, d.w, d.h) : geo;
       if (bmp && (bmp.width !== d.w || bmp.height !== d.h)) {
         const big = await createImageBitmap(bmp, { resizeWidth: d.w, resizeHeight: d.h, resizeQuality: "high" }); bmp.close(); bmp = big;
       }
@@ -1214,20 +1231,23 @@ async function loadDetail(s, d, t) {
       if (d.dead) { pieces.forEach(p => p.b.close()); return; }
       lumP = luminanceAsync(pieces.map(p => ({ b: p.b, x: p.dx / d.w, y: p.dy / d.h, w: p.b.width / d.w, h: p.b.height / d.h })), d.w, d.h);
     }
+    const plan = s.kind === "wms" ? null : irPlan(s, t, d.level, d.x0, d.y0, d.cw, d.ch);
+    if (plan) await Promise.all(plan.tiles.map(p => fetchBlob(p.url).catch(() => null)));     // infrarouge en réserve
     await uploadSlot();
     if (d.dead) { pieces.forEach(p => p.b.close()); return; }
     tex = makeTexture(d.w, d.h);
     for (const p of pieces) gl.texSubImage2D(gl.TEXTURE_2D, 0, p.dx, p.dy, gl.RGBA, gl.UNSIGNED_BYTE, p.b);
-    gl.generateMipmap(gl.TEXTURE_2D);
-    rec.lum = await lumP;
     pieces.forEach(p => p.b.close());
+    const irT = plan ? await irTexture(plan) : irKeep && gfTex(0, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, irKeep, false);
+    tex = nightMix(tex, d.w, d.h, irT, plan ? plan.map : [1, 1, 0, 0], s, d.rect, t);
+    rec.lum = await lumP;
     if (d.dead || d.imgs.get(t) !== rec) { gl.deleteTexture(tex); return; }
     rec.tex = tex; dirty = true;
     queueDetailFlows(s, d);
     if (d === s.detNext && detailComplete(s, d)) { freeDetail(s.det); s.det = d; s.detNext = null; }
   } catch (e) {
     rec.failed = (rec.failed || 0) + 1;
-  } finally { rec.loading = false; loads--; reconcile(); }
+  } finally { if (irKeep) irKeep.close(); rec.loading = false; loads--; reconcile(); }
 }
 
 function freeDetail(d) {
@@ -1370,17 +1390,16 @@ function updateHd() {
 }
 
 // Images A/B qui encadrent l'instant t (parmi celles déjà chargées)
-function pairOf(map, t, maxGap = Infinity) {
+// Pas de fondu ni de mouvement calculé : on montre toujours la dernière vraie image prise (coupe nette, comme un timelapse)
+function pairOf(map, t) {
   let a = null, b = null;
   for (const [tt, r] of map) {
     if (!r.tex) continue;
     if (tt <= t && (!a || tt > a.t)) a = { t: tt, tex: r.tex };
     if (tt > t && (!b || tt < b.t)) b = { t: tt, tex: r.tex };
   }
-  if (!a) return b ? { a: b, b, f: 0 } : null;
-  if (!b) return { a, b: a, f: 0 };
-  if (b.t - a.t > maxGap) { const n = t - a.t < b.t - t ? a : b; return { a: n, b: n, f: 0 }; }   // trou : pas de fondu
-  return { a, b, f: (t - a.t) / (b.t - a.t) };
+  const n = a || b;
+  return n ? { a: n, b: n, f: 0 } : null;
 }
 const gapOf = s => s.cadence * 60e3 * 2.6;
 
@@ -1586,7 +1605,9 @@ async function frProcess(t) {
     const lumP = luminanceAsync([{ b: bm[0], x: 0, y: 0, w: 1, h: 1 }], FR.w, FR.h);
     await uploadSlot();
     if (FR.imgs.get(t) !== rec) return;
-    const tex = await frSharpen(bm[0], bm[1], bm[2]);
+    let tex = await frSharpen(bm[0], bm[1], bm[2]);
+    const irT = bm[2] && gfTex(0, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bm[2], false);
+    tex = nightMix(tex, FR.w, FR.h, irT, [1, 1, 0, 0], MTG, FR.rect, t);
     rec.lum = await lumP;
     if (FR.imgs.get(t) !== rec) { gl.deleteTexture(tex); return; }
     rec.tex = tex; dirty = true;
@@ -1714,6 +1735,80 @@ function gfPass(prog, target, w, h, inputs) {
   inputs.forEach((t, i) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, t || blank); });
   gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 }
+/* --- Jour et nuit, sans trucage. Le jour : l'image couleur du satellite. La nuit, les satellites météo ne voient
+   pas la lumière (ni celle des villes) : seule leur image infrarouge (la chaleur) montre les nuages, en gris, sur un
+   sol noir. Les images « GeoColor » toutes faites posent la nuit un fond fixe de lumières des villes (une moyenne
+   annuelle, qui ne s'éteint jamais) : on n'en garde que la partie de jour. La limite suit le vrai soleil, pixel par
+   pixel, à l'heure de la prise de vue. --- */
+const NIGHT_FS = GF_HEAD + `uniform sampler2D uDay, uIr;
+uniform vec2 uSize; uniform vec4 uRect, uGeo, uScl, uIrMap; uniform vec3 uSun, uIrK;
+out vec4 o;
+const float REQ = 6378.137, RPOL = 6356.7523, R2 = (REQ * REQ) / (RPOL * RPOL);
+bool lonlat(vec2 U, out float lat, out float lon){
+  if (uGeo.w > 0.5) { lon = uScl.x + U.x / uScl.z; lat = uScl.y - U.y / uScl.w; return true; }
+  float x = (U.x - 0.5 - uScl.z) / uScl.x, y = (0.5 + uScl.w - U.y) / uScl.y;
+  vec3 d = uGeo.z > 0.5 ? vec3(cos(x) * cos(y), -sin(x), cos(x) * sin(y)) : vec3(cos(y) * cos(x), -cos(y) * sin(x), sin(y));
+  float H = uGeo.y, a = d.x * d.x + d.y * d.y + R2 * d.z * d.z, b = -2.0 * H * d.x, c = H * H - REQ * REQ, disc = b * b - 4.0 * a * c;
+  if (disc < 0.0) return false;
+  float L = (-b - sqrt(disc)) / (2.0 * a), X = H - L * d.x, Y = -L * d.y, Z = L * d.z;
+  lon = uGeo.x + atan(Y, X); lat = atan(R2 * Z / sqrt(X * X + Y * Y));
+  return true;
+}
+void main(){
+  vec2 q = gl_FragCoord.xy / uSize;
+  vec3 day = textureLod(uDay, q, 0.0).rgb;
+  float lat, lon;
+  if (!lonlat(mix(uRect.xy, uRect.zw, q), lat, lon)) { o = vec4(day, 1.0); return; }
+  vec3 P = vec3(cos(lat) * cos(lon), cos(lat) * sin(lon), sin(lat));
+  // image en carte (Meteosat-12) : hors de ce que voit le satellite, le serveur met du gris : c'est l'espace, donc noir
+  if (uGeo.w > 0.5 && dot(P, vec3(cos(uGeo.x), sin(uGeo.x), 0.0)) < 0.152) { o = vec4(0.0, 0.0, 0.0, 1.0); return; }
+  float sd = dot(P, uSun);
+  // l'image couleur n'a plus de données quand le soleil est à moins de ~3° au-dessus de l'horizon (EUMETSAT la laisse
+  // en blanc, le CIRA y pose ses lumières de villes) : en dessous de 3,4°, infrarouge seul ; au-dessus de 7°, couleur seule
+  float dw = smoothstep(0.06, 0.12, sd);
+  vec3 night = vec3(0.0);
+  if (uIrK.x > 0.5 && dw < 1.0) {
+    vec3 ir = textureLod(uIr, q * uIrMap.xy + uIrMap.zw, 0.0).rgb;
+    // les sommets les plus froids sont colorés dans l'infrarouge du CIRA : ce sont les plus clairs
+    float v = max(ir.r, max(ir.g, ir.b)) - min(ir.r, min(ir.g, ir.b)) > 0.12 ? 1.0 : dot(ir, vec3(0.3333));
+    float n = clamp((v - uIrK.y) / (uIrK.z - uIrK.y), 0.0, 1.0);
+    night = vec3(n * n * (3.0 - 2.0 * n) * 0.6);
+  }
+  o = vec4(mix(night, day, dw), 1.0);
+}`;
+let NM = null;
+// dayTex (W x H, couvrant la zone `rect` de l'image entière du satellite s) -> nouvelle texture jour / nuit
+function nightMix(dayTex, W, H, irTex, irMap, s, rect, t) {
+  if (!NM) {
+    NM = gfProgram(NIGHT_FS, ["uDay", "uIr", "uSize", "uRect", "uGeo", "uScl", "uIrMap", "uSun", "uIrK"]);
+    NM.fb = gl.createFramebuffer();
+    gl.useProgram(NM.p); gl.uniform1i(NM.u.uDay, 0); gl.uniform1i(NM.u.uIr, 1);
+  }
+  const out = makeTexture(W, H);
+  gl.useProgram(NM.p);
+  const i = 4 * s.idx;
+  gl.uniform2f(NM.u.uSize, W, H);
+  gl.uniform4fv(NM.u.uRect, rect);
+  gl.uniform4fv(NM.u.uGeo, geo.subarray(i, i + 4));
+  gl.uniform4fv(NM.u.uScl, scl.subarray(i, i + 4));
+  gl.uniform4fv(NM.u.uIrMap, irMap);
+  gl.uniform3fv(NM.u.uSun, sunVector(t));
+  gl.uniform3f(NM.u.uIrK, irTex ? 1 : 0, s.irLvl[0], s.irLvl[1]);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, NM.fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, out, 0);
+  gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+  gl.viewport(0, 0, W, H);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, irTex || blank);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, dayTex);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.drawBuffers([gl.BACK]);
+  gl.bindTexture(gl.TEXTURE_2D, out); gl.generateMipmap(gl.TEXTURE_2D);
+  gl.deleteTexture(dayTex); if (irTex) gl.deleteTexture(irTex);
+  dirty = true;
+  return out;
+}
 async function frSharpen(g, p, q) {
   const W = FR.w, H = FR.h;
   gl.activeTexture(gl.TEXTURE0);         // ne jamais toucher aux autres unités (mouvement des nuages en 15)
@@ -1776,7 +1871,6 @@ const PHOTOS = [
   { id: "terra", name: "MODIS · Terra", res: "250 m", pass: "vers 11 h", layer: "MODIS_Terra_CorrectedReflectance_TrueColor", tms: 9, ext: "jpg" },
   { id: "n20", name: "VIIRS · NOAA-20", res: "375 m", pass: "vers 14 h", layer: "VIIRS_NOAA20_CorrectedReflectance_TrueColor", tms: 9, ext: "jpg" },
   { id: "n21", name: "VIIRS · NOAA-21", res: "375 m", pass: "vers 14 h", layer: "VIIRS_NOAA21_CorrectedReflectance_TrueColor", tms: 9, ext: "jpg" },
-  { id: "s2", name: "Sentinel-2", res: "30 m", pass: "vers 11 h", layer: "HLS_S30_Nadir_BRDF_Adjusted_Reflectance", tms: 12, ext: "png", stack: true },
 ];
 const PH = { cur: null, date: null, latest: {}, probing: {}, mask: null };
 const ymd = t => new Date(t).toISOString().slice(0, 10);
@@ -1919,7 +2013,8 @@ const orthoSlots = [];
 let orthoLoads = 0, orthoTimer = null;
 const kEq = () => view.mode === "flat" ? view.k : globeScale() * Math.cos(view.lat);   // px par radian de longitude
 const orthoFade = () => PH.cur ? 1 : view.mode === "flat" && inOrtho(view.lat, view.lon) ? smooth(ORTHO_IN, ORTHO_FULL, groundScale()) : 0;
-const groundOn = () => !!PH.cur || groundScale() * view.dpr >= GROUND_IN;
+// plus de photos fixes (IGN, Sentinel-2) mêlées au direct : seule la photo du jour choisie dans le menu utilise ces tuiles
+const groundOn = () => !!PH.cur;
 function freeOrtho(o) { o.dead = true; if (o.tex) gl.deleteTexture(o.tex); o.tex = null; }
 
 // Tuiles (fractionnaires) couvrant l'écran au niveau z : [x0, y0, x1, y1], null si une partie de l'écran est hors du globe
@@ -2132,7 +2227,7 @@ function draw() {
   {   // grossissement de l'image satellite : pixels d'écran (de la passe 1) par pixel satellite
     const s = state.active, satKm = !s ? 1.2 : s.id === "mtg" ? 0.8 : s.id === "msg9" ? 3.5 : 1.2;
     const mag = satKm * groundScale() * view.dpr * view.scale / 6371;
-    gl.uniform2f(UP.uRing, clamp(mag * 0.6, 2.5, 7), 0.22 + 0.14 * smooth(1.5, 4, mag));
+    gl.uniform2f(UP.uRing, clamp(mag * 0.6, 2.5, 7), 0);     // pas de relief ajouté aux nuages
   }
   const o0 = orthoSlots.length > 1 ? orthoSlots[0] : null, o1 = orthoSlots[orthoSlots.length - 1] || null;
   const now = performance.now();
@@ -2728,14 +2823,6 @@ setInterval(renderSats, 30e3);
 issUpdate();
 setInterval(issUpdate, 5000);
 
-fetchBitmap(BASE_URL).then(bmp => {
-  baseTex = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, baseTex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
-  gl.generateMipmap(gl.TEXTURE_2D);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-  bmp.close(); dirty = true;
-}).catch(() => {});
+// (plus de Terre de fond « Blue Marble » : on ne montre que ce que les satellites voient)
 
 fetch("lib/countries-50m.json").then(r => r.json()).then(world => { borders = parseBorders(world); overlayDirty = true; phMask(world); }).catch(() => {});
