@@ -27,6 +27,13 @@
 - GOES, Meteosat-9 et Himawari passent par `functions/slider` (relais CIRA).
 - Photos du jour, France seulement : WMTS NASA GIBS (MODIS, VIIRS, HLS_S30 pour Sentinel-2). Pour Sentinel-2, `phTile` assemble une composition sans nuages par tuile.
 
+## Pré-chargement France (Worker `vuedenhaut-collecte`)
+- `collector/` : Worker séparé, lancé toutes les 10 min. Il enregistre dans Cloudflare KV (lien `FRKV`, effacement automatique après 26 h) les images France HD des dernières 24 h.
+- `functions/eum/wms.js` lit KV avant d'aller chez EUMETSAT (en-tête `X-Source: kv`).
+- Les adresses viennent de `shared/france.js`, qui doit rester identique à `frUrls()` dans app.js.
+- Offre gratuite, sans carte : 1 000 écritures KV par jour (garde-fou à 900) et 100 000 lectures par jour.
+
 ## Tester
-- `npx --yes wrangler@4 pages dev --port 8790` (configuration `pages-dev` dans `.claude/launch.json`).
+- `npx --yes wrangler@4 pages dev --port 8790` (configuration `pages-dev` dans `.claude/launch.json`). Avec KV : ajouter `--kv FRKV --persist-to .wrangler/state`.
+- Collecteur : `wrangler dev --test-scheduled` dans `collector/`, avec un `id` de KV local, puis appeler `/__scheduled`.
 - Vérifier sur ordinateur et sur téléphone (375×812), de jour comme de nuit.
