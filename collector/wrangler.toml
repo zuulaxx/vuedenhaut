@@ -10,4 +10,4 @@ crons = ["*/10 * * * *"]
 
 [[kv_namespaces]]
 binding = "FRKV"
-id = "REMPLACER_PAR_ID_KV"
+id = "82d9d2aac8a244bc9904f75cd7cb900d"

@@ -1,3 +1,8 @@
 name = "vuedenhaut"
 pages_build_output_dir = "./public"
 compatibility_date = "2026-11-01"
+
+# Images France HD gardées prêtes par le collecteur (collector/)
+[[kv_namespaces]]
+binding = "FRKV"
+id = "82d9d2aac8a244bc9904f75cd7cb900d"
