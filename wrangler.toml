@@ -1,8 +1,17 @@
+# Worker Cloudflare « vuedenhaut » : site + relais d'images + collecteur (offre gratuite).
 name = "vuedenhaut"
-pages_build_output_dir = "./public"
+main = "src/index.js"
 compatibility_date = "2026-11-01"
 
-# Images France HD gardées prêtes par le collecteur (collector/)
+# fichiers du site, publiés tels quels
+[assets]
+directory = "./public"
+
+# collecteur des images France : toutes les 10 minutes
+[triggers]
+crons = ["*/10 * * * *"]
+
+# images France HD gardées prêtes 24 h
 [[kv_namespaces]]
 binding = "FRKV"
 id = "82d9d2aac8a244bc9904f75cd7cb900d"

@@ -2,9 +2,9 @@
   "version": "0.0.1",
   "configurations": [
     {
-      "name": "pages-dev",
+      "name": "dev",
       "runtimeExecutable": "npx",
-      "runtimeArgs": ["--yes", "wrangler@4", "pages", "dev", "--port", "8790", "--ip", "127.0.0.1"],
+      "runtimeArgs": ["--yes", "wrangler@4", "dev", "--port", "8790", "--ip", "127.0.0.1", "--test-scheduled", "--persist-to", ".wrangler/state"],
       "port": 8790
     }
   ]

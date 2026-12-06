@@ -3,7 +3,7 @@
 La Terre en direct vue de l'espace, avec un zoom très fin sur la France.
 Le site marche sur ordinateur, tablette et téléphone.
 
-**Site en ligne : https://vuedenhaut.pages.dev**
+**Site en ligne : Worker Cloudflare `vuedenhaut` (adresse en `workers.dev`)**
 
 ## Ce que montre le site
 
@@ -18,24 +18,21 @@ Le site marche sur ordinateur, tablette et téléphone.
 | `public/index.html` | page, styles et interface |
 | `public/app.js` | tout le moteur : chargement des images et rendu WebGL2 |
 | `public/lib/` | contours des pays (TopoJSON) et bibliothèque `topojson-client` |
-| `functions/slider/[[path]].js` | Pages Function qui relaie les images du CIRA, avec cache Cloudflare |
-| `wrangler.toml` | configuration Cloudflare Pages (projet `vuedenhaut`, dossier publié `public`) |
+| `src/index.js` | Worker : aiguillage des adresses et lancement du collecteur toutes les 10 min |
+| `src/eum.js`, `src/slider.js` | relais des images EUMETSAT et CIRA, avec cache Cloudflare |
+| `src/collect.js`, `src/france.js` | collecteur : garde les images France HD des dernières 24 h prêtes dans Cloudflare KV |
+| `wrangler.toml` | configuration du Worker `vuedenhaut` (site, stockage KV, lancement toutes les 10 min) |
 
 Il n'y a aucune étape de build : les fichiers de `public/` sont publiés tels quels.
 
 ## Publication
 
-Le projet Cloudflare Pages `vuedenhaut` est relié à ce dépôt GitHub :
-
-- chaque `git push` sur `main` republie le site en production ;
-- les autres branches obtiennent une adresse de prévisualisation.
-
-Il n'y a pas de commande de build : le dossier publié est `public`.
+Le Worker Cloudflare `vuedenhaut` est relié à ce dépôt GitHub (Workers Builds) : chaque `git push` sur `main` republie le site. Il n'y a pas d'étape de build : les fichiers de `public/` sont publiés tels quels.
 
 ## Tester sur sa machine
 
 ```
-npx --yes wrangler@4 pages dev --port 8790
+npx --yes wrangler@4 dev --port 8790 --test-scheduled
 ```
 
-Ouvrir ensuite http://localhost:8790. Cette commande lance aussi le relais `functions/`.
+Ouvrir ensuite http://localhost:8790. Pour lancer le collecteur à la main, ouvrir http://localhost:8790/__scheduled.
