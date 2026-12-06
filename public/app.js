@@ -59,7 +59,7 @@ SATS.forEach((s, i) => Object.assign(s, { idx: i, times: [], tsStr: new Map(), i
   err: null, det: null, detNext: null }));
 
 const state = {
-  hours: 24, speed: 8,           // toujours 24 h d'images ; minutes de données par seconde réelle
+  hours: 24, speed: 24,           // toujours 24 h d'images ; minutes de données par seconde réelle
   playing: true, live: false, t: 0, start: 0, end: 0, rate: 0, buffering: false,
   borders: true, iss: true, active: null, detSats: [], detSlots: [],
 };
@@ -663,19 +663,99 @@ let loads = 0;
 const baseLevel = () => state.hours <= 1 ? PROFILE.base1h : 0;
 const baseSize = s => s.kind === "wms" ? [800 << baseLevel(), 810 << baseLevel()] : [s.tile << baseLevel(), s.tile << baseLevel()];
 
-async function fetchBitmap(url) {
-  const r = await fetch(url);
-  if (!r.ok) throw new Error(r.status);
-  const blob = await r.blob();
-  if (!blob.type.startsWith("image/")) throw new Error("pas une image");
-  return createImageBitmap(blob);
+/* --- Réserve d'images sur l'appareil (Cache Storage) : chaque image satellite téléchargée y est rangée, si bien que
+   la vidéo des 24 h, une fois préparée, se relit sans aucun téléchargement (et reste prête après un rechargement).
+   Les images de plus de 26 h sont effacées. --- */
+const IMG_CACHE = "vdh-images-1", CACHE_MAX = MOBILE ? 3500 : 9000;
+let imgCache = null;
+const cachedUrls = new Set(), fetchedUrls = new Set(), inflight = new Map();
+const absUrl = u => new URL(u, location.href).href;
+function urlTime(u) {
+  let m = /[?&]time=([^&]+)/.exec(u);
+  if (m) return Date.parse(decodeURIComponent(m[1]));
+  m = /\/(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)\//.exec(u);
+  return m ? Date.UTC(m[1], m[2] - 1, m[3], m[4], m[5], m[6]) : NaN;
 }
+const cacheReady = (async () => {
+  try {
+    if (!self.caches || !isSecureContext) return;
+    imgCache = await caches.open(IMG_CACHE);
+    for (const k of await imgCache.keys()) cachedUrls.add(k.url);
+    pruneCache();
+  } catch (e) { imgCache = null; }
+})();
+let pruneTimer = null;
+function pruneCache() {
+  clearTimeout(pruneTimer);
+  pruneTimer = setTimeout(async () => {
+    if (!imgCache) return;
+    const old = Date.now() - 26 * 3600e3, keys = await imgCache.keys().catch(() => []);
+    let extra = keys.length - CACHE_MAX;
+    for (const k of keys) {                        // dans l'ordre d'arrivée : les plus anciennes d'abord
+      if (urlTime(k.url) < old || extra-- > 0) { cachedUrls.delete(k.url); imgCache.delete(k).catch(() => {}); }
+    }
+  }, 4000);
+}
+// Contenu d'une image : depuis la réserve si elle y est, sinon téléchargée (une seule fois même si demandée deux fois)
+async function fetchBlob(url) {
+  const u = absUrl(url);
+  await cacheReady;
+  if (imgCache && cachedUrls.has(u)) {
+    const r = await imgCache.match(u).catch(() => null);
+    if (r) { const b = await r.blob(); if (b.type.startsWith("image/")) { fetchedUrls.add(u); return b; } }
+    cachedUrls.delete(u);
+  }
+  if (inflight.has(u)) return inflight.get(u);
+  const p = (async () => {
+    const r = await fetch(u);
+    if (!r.ok) throw new Error(r.status);
+    const b = await r.blob();
+    if (!b.type.startsWith("image/")) throw new Error("pas une image");
+    // le serveur WMS renvoie l'image la plus récente quand l'heure demandée n'existe pas : on ne la garde pas
+    if (imgCache && !/Default value/i.test(r.headers.get("warning") || ""))
+      await imgCache.put(u, new Response(b, { headers: { "Content-Type": b.type } }))
+        .then(() => { cachedUrls.add(u); if (cachedUrls.size > CACHE_MAX) pruneCache(); }, () => {});
+    fetchedUrls.add(u);
+    return b;
+  })().finally(() => inflight.delete(u));
+  inflight.set(u, p);
+  return p;
+}
+async function fetchBitmap(url) { return createImageBitmap(await fetchBlob(url)); }
+setInterval(pruneCache, 3600e3);
 const sliderDir = (s, t, level) => {
   const ts = s.tsStr.get(t);
   return `/slider/imagery/${ts.slice(0, 4)}/${ts.slice(4, 6)}/${ts.slice(6, 8)}/${s.key}---full_disk/geocolor/${ts}/${pad(level, 2)}`;
 };
 const wmsUrl = (s, t, bbox, w, h, layer = s.layer, fmt = "jpeg") => `${EUM}/wms?service=WMS&version=1.3.0&request=GetMap&layers=${layer}&styles=` +
   `&crs=CRS:84&bbox=${bbox.join(",")}&width=${w}&height=${h}&format=image/${fmt}&time=${encodeURIComponent(new Date(t).toISOString())}`;
+// Adresses des fichiers qui composent une image de base, une image détail, une image France HD
+function baseUrls(s, t, level) {
+  if (s.kind === "wms") return [wmsUrl(s, t, s.bbox, 800 << level, 810 << level)];
+  const n = 1 << level, dir = sliderDir(s, t, level), out = [];
+  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) out.push(`${dir}/${pad(r, 3)}_${pad(c, 3)}.png`);
+  return out;
+}
+function detailUrls(s, d, t) {
+  if (s.kind === "wms") {
+    const fine = s.pan && d.panR >= 1.4, [sLo, sHi] = sunRange(d.bbox, t);
+    const pxKm = s.panKm / d.panR, sz = km => { const f = fine ? Math.min(1, pxKm / km) : 1; return [Math.max(8, Math.round(d.w * f)), Math.max(8, Math.round(d.h * f))]; };
+    return [wmsUrl(s, t, d.bbox, ...sz(1.6)),
+      fine && sHi > 0.02 ? wmsUrl(s, t, d.bbox, ...sz(0.45), s.pan) : null,
+      fine && sLo < 0.2 ? wmsUrl(s, t, d.bbox, ...sz(0.9), s.ir, "png") : null];
+  }
+  const dir = sliderDir(s, t, d.level), out = [];
+  for (let r = d.r0; r <= d.r1; r++) for (let c = d.c0; c <= d.c1; c++) out.push(`${dir}/${pad(r, 3)}_${pad(c, 3)}.png`);
+  return out;
+}
+function frUrls(t) {
+  const sz = km => { const f = Math.min(1, FR.pxKm / km); return [Math.max(8, Math.round(FR.w * f)), Math.max(8, Math.round(FR.h * f))]; };
+  const [sLo, sHi] = sunRange(FR.bbox, t);
+  // la nuit, la couleur porte seule les contours des nuages : on la prend plus fine (1 km)
+  return [wmsUrl(MTG, t, FR.bbox, ...sz(sHi > 0.02 ? 1.6 : 1.0)),
+    sHi > 0.02 ? wmsUrl(MTG, t, FR.bbox, ...sz(0.45), MTG.pan) : null,
+    sLo < 0.2 ? wmsUrl(MTG, t, FR.bbox, ...sz(0.9), MTG.ir, "png") : null];
+}
 
 // Contrôle qualité : repère les images abîmées à la source (bandes rouges/bleues ou trous noirs
 // dans le disque, quand le satellite a perdu des données). Analyse une version réduite de l'image.
@@ -880,7 +960,8 @@ function queueFlowsIn(map, recs, p, km, sx, sy) {
     map.set(key, "pending");
     flowJobs.push({ map, key, A: a.lum, B: b.lum, t: a.t, tb: b.t, p, km, sx, sy });
   }
-  for (const k of map.keys()) if (!keep.has(k)) map.delete(k);
+  // les mouvements déjà calculés restent (quelques ko chacun) : la boucle suivante n'a pas à les refaire
+  for (const [k, v] of map) if (!keep.has(k) && (v === "pending" || +k.split("|")[0] < state.start - 3600e3)) map.delete(k);
   nextFlow();
 }
 const queueFlows = s => queueFlowsIn(s.flows, [...s.imgs.values()], 1, imageKm(s), 1, 1);
@@ -1030,7 +1111,7 @@ async function loadBase(s, img, level) {
     let tex, lumP;
     if (s.kind === "wms") {
       const [w, h] = [800 << level, 810 << level];
-      const bmp = await fetchBitmap(wmsUrl(s, img.t, s.bbox, w, h));
+      const bmp = await fetchBitmap(baseUrls(s, img.t, level)[0]);
       if (!img.checked && looksBroken(s, [{ b: bmp, x: 0, y: 0, w: 1, h: 1 }])) { bmp.close(); throw new Error("abîmée"); }
       lumP = luminanceAsync([{ b: bmp, x: 0, y: 0, w: 1, h: 1 }], w, h);
       await uploadSlot();
@@ -1079,12 +1160,10 @@ async function loadDetail(s, d, t) {
     let tex, lumP, pieces;
     if (s.kind === "wms") {
       // image couleur (~2 km) + images prises au même instant : visible à 500 m (jour), infrarouge à 1 km (nuit)
-      const fine = s.pan && d.panR >= 1.4, [sLo, sHi] = sunRange(d.bbox, t);
       // chaque image est demandée à sa vraie finesse (le serveur agrandit en gros carrés) puis agrandie en douceur ici
-      const pxKm = s.panKm / d.panR, sz = km => { const f = fine ? Math.min(1, pxKm / km) : 1; return [Math.max(8, Math.round(d.w * f)), Math.max(8, Math.round(d.h * f))]; };
-      const [geo, pan, ir] = await Promise.all([fetchBitmap(wmsUrl(s, t, d.bbox, ...sz(1.6))),
-        fine && sHi > 0.02 ? fetchBitmap(wmsUrl(s, t, d.bbox, ...sz(0.45), s.pan)).catch(() => null) : null,
-        fine && sLo < 0.2 ? fetchBitmap(wmsUrl(s, t, d.bbox, ...sz(0.9), s.ir, "png")).catch(() => null) : null]);
+      const [uGeo, uPan, uIr] = detailUrls(s, d, t);
+      const [geo, pan, ir] = await Promise.all([fetchBitmap(uGeo),
+        uPan ? fetchBitmap(uPan).catch(() => null) : null, uIr ? fetchBitmap(uIr).catch(() => null) : null]);
       let bmp = pan || ir ? await panSharpen(geo, pan, ir, d.panR, d.w, d.h) : geo;
       if (bmp && (bmp.width !== d.w || bmp.height !== d.h)) {
         const big = await createImageBitmap(bmp, { resizeWidth: d.w, resizeHeight: d.h, resizeQuality: "high" }); bmp.close(); bmp = big;
@@ -1103,7 +1182,7 @@ async function loadDetail(s, d, t) {
         if (ix1 <= ix0 || iy1 <= iy0) continue;
         const dx = X(ix0), dy = Y(iy0), dw = X(ix1) - dx, dh = Y(iy1) - dy;
         if (dw < 1 || dh < 1) continue;
-        jobs.push(fetch(`${dir}/${pad(r, 3)}_${pad(c, 3)}.png`).then(res => res.ok ? res.blob() : null).then(blob => blob &&
+        jobs.push(fetchBlob(`${dir}/${pad(r, 3)}_${pad(c, 3)}.png`).catch(() => null).then(blob => blob &&
           createImageBitmap(blob, ix0 - c * s.tile, iy0 - r * s.tile, ix1 - ix0, iy1 - iy0,
             dw === ix1 - ix0 && dh === iy1 - iy0 ? {} : { resizeWidth: dw, resizeHeight: dh, resizeQuality: "high" })
         ).then(b => b && { b, dx, dy }, () => null));
@@ -1189,7 +1268,7 @@ function reconcile() {
   }
   todo.sort((a, b) => a.p - b.p || a.d - b.d);
   while (loads < PROFILE.maxLoads && todo.length) todo.shift().run();
-  frPump(); frTextures();
+  frPump(); frTextures(); prepPump();
   updateLoaded();
 }
 
@@ -1201,7 +1280,23 @@ function updateLoaded() {
     if (d && state.detSats.includes(s)) for (const t of s.imgs.keys()) { dt++; if (d.imgs.get(t)?.tex) dok++; }
   }
   const lb = $("loaded");
-  if (streaming() && state.end > state.start) {      // partie déjà chargée devant la lecture
+  lb.style.background = "";
+  if (PREP.on && PREP.byT.size && state.end > state.start) {      // vidéo préparée : partie des 24 h déjà téléchargée
+    const span = state.end - state.start, pos = t => clamp(100 * (t - state.start) / span, 0, 100).toFixed(2) + "%";
+    const times = [...PREP.byT.keys()].sort((a, b) => a - b), stops = [];
+    let runFrom = null;
+    times.forEach((t, i) => {
+      const ok = PREP.byT.get(t).every(prepDone), end = i + 1 < times.length ? times[i + 1] : state.end;
+      if (ok && runFrom === null) runFrom = t;
+      if ((!ok || i === times.length - 1) && runFrom !== null) {
+        const stop = ok ? end : t;
+        stops.push(`transparent ${pos(runFrom)}`, `rgba(255,255,255,.3) ${pos(runFrom)}`, `rgba(255,255,255,.3) ${pos(stop)}`, `transparent ${pos(stop)}`);
+        runFrom = null;
+      }
+    });
+    lb.style.left = "0"; lb.style.width = "100%";
+    lb.style.background = stops.length ? `linear-gradient(to right, ${stops.join(", ")})` : "transparent";
+  } else if (streaming() && state.end > state.start) {      // partie déjà chargée devant la lecture
     const s = state.active && !state.active.err ? state.active : SATS.find(x => x.imgs.size);
     let reach = state.t;
     if (s) for (const t of s.times) {
@@ -1427,15 +1522,10 @@ function frPump() {
 async function frFetch(t) {
   const rec = FR.raw.get(t) || { t, tries: 0 };
   rec.state = "loading"; FR.raw.set(t, rec); FR.loading++;
-  const blob = url => fetch(url).then(r => { if (!r.ok) throw new Error(r.status); return r.blob(); })
-    .then(b => { if (!b.type.startsWith("image/")) throw new Error("pas une image"); return b; });
-  const sz = km => { const f = Math.min(1, FR.pxKm / km); return [Math.max(8, Math.round(FR.w * f)), Math.max(8, Math.round(FR.h * f))]; };
   try {
-    const [sLo, sHi] = sunRange(FR.bbox, t);
-    // la nuit, la couleur porte seule les contours des nuages : on la prend plus fine (1 km)
-    const [geo, pan, ir] = await Promise.all([blob(wmsUrl(MTG, t, FR.bbox, ...sz(sHi > 0.02 ? 1.6 : 1.0))),
-      sHi > 0.02 ? blob(wmsUrl(MTG, t, FR.bbox, ...sz(0.45), MTG.pan)).catch(() => null) : null,
-      sLo < 0.2 ? blob(wmsUrl(MTG, t, FR.bbox, ...sz(0.9), MTG.ir, "png")).catch(() => null) : null]);
+    const [uGeo, uPan, uIr] = frUrls(t);
+    const [geo, pan, ir] = await Promise.all([fetchBlob(uGeo),
+      uPan ? fetchBlob(uPan).catch(() => null) : null, uIr ? fetchBlob(uIr).catch(() => null) : null]);
     Object.assign(rec, { geo, pan, ir, state: "ok" });
   } catch (e) {
     rec.state = "fail"; rec.tries++; rec.retryAt = Date.now() + 20e3;
@@ -1453,7 +1543,7 @@ function frWanted() {
   if (!FR.on || !T.length) return out;
   let i = T.findIndex(t => t > state.t);
   if (i < 0) i = T.length;
-  for (const t of T.slice(Math.max(0, i - 2), Math.max(0, i - 2) + FR_TEX)) out.add(t);
+  for (const t of T.slice(Math.max(0, i - 1), Math.max(0, i - 1) + FR_TEX)) out.add(t);
   return out;
 }
 function frTextures() {
@@ -2173,7 +2263,13 @@ function renderClock() {
   const live = state.end - t < 60e3;
   const today = new Date().toDateString() === new Date(t).toDateString();
   $("hm").textContent = (today ? "" : "hier ") + hm(t);
-  $("ago").textContent = state.buffering ? "chargement des images…" : live ? `dernière image reçue · prise il y a ${ago(t)}` : `il y a ${ago(t)}`;
+  const waiting = state.playing && PREP.wait, pct = Math.floor(PREP.pct * 100);
+  $("prep").classList.toggle("show", waiting);
+  if (waiting) {
+    $("prepTxt").textContent = `Chargement de la vidéo des 24 h · ${pct} %`;
+    $("prepBar").style.width = pct + "%";
+  }
+  $("ago").textContent = waiting ? `préparation de la vidéo · ${pct} %` : state.buffering ? "chargement des images…" : live ? `dernière image reçue · prise il y a ${ago(t)}` : `il y a ${ago(t)}`;
   $("pill").classList.toggle("off", !live);
   const f = state.end > state.start ? (t - state.start) / (state.end - state.start) : 1;
   $("fill").style.width = (f * 100) + "%";
@@ -2198,7 +2294,10 @@ function setPlaying(on) {
 }
 $("play").onclick = () => {
   if (!state.playing && state.t >= state.end - 60e3) { state.t = state.start; reconcile(); }   // en direct : relire les 24 h
-  setLive(false); setPlaying(!state.playing);
+  setLive(false);
+  const on = !state.playing;
+  setPlaying(on);
+  if (on) prepStart();
 };
 // Bouton « Direct » : affiche tout de suite la dernière image reçue, et la suit quand une nouvelle arrive
 function setLive(on) {
@@ -2437,6 +2536,70 @@ async function issUpdate() {
    ===================================================================== */
 let lastFrame = performance.now(), lastClock = 0, slow = 0, fast = 0, slowFor = 0;
 
+/* --- Préparation de la vidéo : quand on lance la lecture, toutes les images des 24 h nécessaires à la vue
+   (images de base, images détail de la zone regardée, France en très haute définition) sont d'abord
+   téléchargées dans la réserve de l'appareil, avec la progression affichée. La lecture démarre ensuite,
+   et peut aller très vite sans jamais attendre ni montrer d'image floue. Si l'on zoome ou se déplace
+   pendant la lecture, les nouvelles images sont préparées de la même façon. --- */
+const PREP_CONC = MOBILE ? 4 : 6;
+const PREP = { on: false, wait: false, key: "", list: [], byT: new Map(), fails: new Map(), busy: new Set(),
+  total: 0, done: 0, pct: 1, last: 0 };
+const prepDone = u => fetchedUrls.has(u) || cachedUrls.has(u) || (PREP.fails.get(u)?.n || 0) >= 3;
+function prepKey() {
+  return [state.start, state.end, baseLevel(), FR.on, ...SATS.map(s => `${s.id}${s.err ? "x" : ""}${s.vis === false ? "h" : ""}${s.times.length}` +
+    (state.detSats.includes(s) ? (s.detNext || s.det || {}).key : ""))].join("|");
+}
+function prepBuild() {
+  const byT = new Map(), level = baseLevel();
+  const add = (t, urls) => {
+    if (t < state.start - 600e3 || t > state.end) return;
+    let a = byT.get(t); if (!a) byT.set(t, a = []);
+    for (const u of urls) if (u) a.push(absUrl(u));
+  };
+  for (const s of SATS) {
+    if (s.err || s.vis === false || !s.times.length) continue;
+    const d = state.detSats.includes(s) && (s.detNext || s.det);
+    for (const t of s.times) { add(t, baseUrls(s, t, level)); if (d) add(t, detailUrls(s, d, t)); }
+  }
+  if (FR.on) for (const t of MTG.times) add(t, frUrls(t));
+  PREP.byT = byT;
+  // ordre : à partir de l'instant lu jusqu'au présent, puis le début des 24 h
+  const from = state.t - 1200e3, times = [...byT.keys()].sort((a, b) => (a < from) - (b < from) || a - b);
+  PREP.list = times.flatMap(t => byT.get(t));
+}
+function prepPump() {
+  if (!PREP.on || !state.end) return;
+  const key = prepKey();
+  if (key !== PREP.key) { PREP.key = key; prepBuild(); }
+  let done = 0;
+  const now = performance.now(), todo = [];
+  for (const u of PREP.list) {
+    if (prepDone(u)) { done++; continue; }
+    if (PREP.busy.has(u) || (PREP.fails.get(u)?.at || 0) > now) continue;
+    if (todo.length < PREP_CONC) todo.push(u);
+  }
+  if (done > PREP.done || PREP.list.length !== PREP.total) PREP.last = now;
+  PREP.total = PREP.list.length; PREP.done = done;
+  PREP.pct = PREP.total ? done / PREP.total : 1;
+  // prête (ou plus aucun progrès depuis 40 s : une source en panne ne bloque pas la lecture indéfiniment)
+  if (PREP.wait && (done >= PREP.total || now - PREP.last > 40e3)) PREP.wait = false;
+  for (const u of todo) {
+    if (PREP.busy.size >= PREP_CONC) break;
+    PREP.busy.add(u);
+    fetchBlob(u).catch(() => {
+      const f = PREP.fails.get(u) || { n: 0 };
+      f.n++; f.at = performance.now() + 15e3; PREP.fails.set(u, f);
+    }).finally(() => { PREP.busy.delete(u); prepPump(); updateLoaded(); });
+  }
+  if (!prepPump.timer && done < PREP.total) prepPump.timer = setTimeout(() => { prepPump.timer = null; prepPump(); }, 3000);
+}
+function prepStart() {
+  PREP.on = true; PREP.key = ""; PREP.last = performance.now();
+  prepPump();
+  PREP.wait = PREP.pct < 1;
+  updateLoaded();
+}
+
 // Avance déjà chargée devant la lecture (en temps des images), pour les satellites à l'écran.
 // withDetail : compter aussi les images détail (netteté) de la zone regardée.
 function readyAhead(withDetail) {
@@ -2474,9 +2637,11 @@ function playbackRate(dt) {
   let ahead = full;
   // la netteté passe avant tout : on ne montre jamais une étape sans son image détaillée ; si elle tarde
   // (connexion lente), la lecture ralentit puis attend, au lieu d'afficher une image floue
-  if (full < 0.6) slowFor += dt; else slowFor = 0;
+  if (full < Math.min(0.6, need)) slowFor += dt; else slowFor = 0;
   if (slowFor > 45) ahead = readyAhead(false) / span;    // source en panne : on finit par avancer quand même
-  const target = clamp((ahead - 0.15) / 2, 0, 1);
+  // à grande vitesse, la fenêtre d'images gardées en mémoire couvre moins de secondes : on se contente de moins d'avance
+  const need = Math.min(2, Math.max(0.3, (PROFILE.window - 3) * 600e3 / span * 0.5));
+  const target = clamp((ahead - 0.15) / need, 0, 1);
   state.rate += (target - state.rate) * Math.min(1, dt * (target < state.rate ? 6 : 1.5));
   if (target === 0 && state.rate < 0.02) state.rate = 0;
   state.buffering = state.rate < 0.05 && target === 0;
@@ -2487,7 +2652,8 @@ function frame(now) {
   const dtMs = now - lastFrame, dt = Math.min(0.1, dtMs / 1000);
   lastFrame = now; lastRaf = performance.now();
   releaseUpload();
-  if (state.playing && state.end) {
+  if (state.playing && state.end && PREP.wait) state.buffering = false;
+  else if (state.playing && state.end) {
     {
       const before = state.t;
       state.t += dt * state.speed * 60e3 * playbackRate(dt);
