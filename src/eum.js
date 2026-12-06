@@ -25,7 +25,8 @@ export async function wms(request, env, waitUntil) {
   const cache = caches.default;
   const key = new Request(new URL(request.url).origin + "/eum/wms?" + qs);
   const hit = await cache.match(key);
-  if (hit) return hit;
+  // X-Source (affiché dans le panneau Stockage) : kv = stock du collecteur, cache = cache Cloudflare, eumetsat = direct
+  if (hit) return hit.headers.get("X-Source") === "kv" ? hit : relabel(hit, "cache");
 
   // image France déjà enregistrée par le collecteur
   if (env.FRKV && isFrQuery(layers, bbox.join(","))) {
@@ -55,9 +56,15 @@ export async function wms(request, env, waitUntil) {
   const warning = up.headers.get("Warning") || "";
   const keep = !/Default value/i.test(warning) && Date.parse(time) < Date.now();
   const headers = { "Content-Type": type, "Access-Control-Allow-Origin": "*",
-    "Cache-Control": keep ? "public, max-age=604800, immutable" : "no-store" };
+    "Cache-Control": keep ? "public, max-age=604800, immutable" : "no-store", "X-Source": "eumetsat" };
   if (warning) headers.Warning = warning;
   const res = new Response(up.body, { headers });
   if (keep) waitUntil(cache.put(key, res.clone()).catch(() => {}));
   return res;
+}
+
+function relabel(res, src) {
+  const r = new Response(res.body, res);
+  r.headers.set("X-Source", src);
+  return r;
 }

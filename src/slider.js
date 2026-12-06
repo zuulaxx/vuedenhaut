@@ -16,7 +16,7 @@ export async function slider(request, path, waitUntil) {
   const cache = caches.default;
   const key = new Request(new URL(request.url).origin + "/slider/" + path);
   const hit = await cache.match(key);
-  if (hit) return hit;
+  if (hit) { const r = new Response(hit.body, hit); r.headers.set("X-Source", "cache"); return r; }
 
   let up;
   try {
@@ -34,6 +34,7 @@ export async function slider(request, path, waitUntil) {
       "Content-Type": isJson ? "application/json" : "image/png",
       "Cache-Control": isJson ? "public, max-age=30" : "public, max-age=604800, immutable",
       "Access-Control-Allow-Origin": "*",
+      "X-Source": "cira",
     },
   });
   waitUntil(cache.put(key, res.clone()).catch(() => {}));

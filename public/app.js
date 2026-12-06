@@ -657,6 +657,20 @@ const baseSize = s => s.kind === "wms" ? [800 << baseLevel(), 810 << baseLevel()
 const IMG_CACHE = "vdh-images-1", CACHE_MAX = MOBILE ? 3500 : 9000;
 let imgCache = null;
 const cachedUrls = new Set(), fetchedUrls = new Set(), inflight = new Map();
+// Réception pendant cette visite (panneau Stockage) : fichiers, octets, provenance, débit
+const NET = { files: 0, bytes: 0, src: {}, hist: [] };
+function netCount(b, src) {
+  NET.files++; NET.bytes += b.size; NET.src[src] = (NET.src[src] || 0) + 1;
+  NET.hist.push([performance.now(), b.size]);
+  while (NET.hist.length && performance.now() - NET.hist[0][0] > 20e3) NET.hist.shift();
+}
+function netSpeed() {        // octets par seconde sur les 20 dernières secondes (0 si rien ne se télécharge)
+  const now = performance.now();
+  while (NET.hist.length && now - NET.hist[0][0] > 20e3) NET.hist.shift();
+  if (NET.hist.length < 2) return 0;
+  const span = Math.max(3000, now - NET.hist[0][0]);
+  return NET.hist.reduce((a, h) => a + h[1], 0) / (span / 1000);
+}
 const absUrl = u => new URL(u, location.href).href;
 function urlTime(u) {
   let m = /[?&]time=([^&]+)/.exec(u);
@@ -722,6 +736,8 @@ async function fetchBlob(url, prio = 0) {
       b = await r.blob();
     } finally { free(); }
     if (!b.type.startsWith("image/")) throw new Error("pas une image");
+    const src = r.headers.get("x-source");
+    netCount(b, src === "kv" ? "kv" : src === "cache" ? "cache" : u.startsWith(location.origin) ? "agences" : "direct");
     // le serveur WMS renvoie l'image la plus récente quand l'heure demandée n'existe pas : on ne la garde pas
     if (imgCache && !/Default value/i.test(r.headers.get("warning") || ""))
       await imgCache.put(u, new Response(b, { headers: { "Content-Type": b.type } }))
@@ -2492,6 +2508,7 @@ async function stRefresh(force) {
     if (!r.ok) throw new Error(r.status);
     ST.data = await r.json(); ST.err = false;
   } catch (e) { ST.err = true; }
+  try { ST.usage = (await navigator.storage.estimate()).usage; } catch (e) { /* non disponible */ }
   stRender();
 }
 // fichiers nécessaires à la vidéo 24 h de la vue actuelle, et ceux déjà présents sur l'appareil
@@ -2505,63 +2522,95 @@ function stDevice() {
   if (FR.on) for (const t of MTG.times) for (const u of frUrls(t)) if (u) { frN++; if (prepDone(absUrl(u))) frDone++; }
   return { n: PREP.list.length, done, frN, frDone };
 }
+const mo = n => n == null ? "?" : n >= 1e9 ? +(n / 1e9).toFixed(2) + " Go" : n >= 1e7 ? Math.round(n / 1e6) + " Mo" : (n / 1e6).toFixed(1) + " Mo";
+const dur = ms => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min ${pad(s % 60, 2)}` : `${Math.floor(s / 3600)} h ${pad(Math.floor(s % 3600 / 60), 2)}`; };
+const pct = (a, b) => b ? Math.floor(a / b * 100) + " %" : "–";
 function stRender() {
   if (!$("store").classList.contains("open")) return;
   const d = ST.data, dev = stDevice(), now = Date.now();
   const rows = r => r.filter(Boolean).map(([a, b]) => `<tr><td>${a}</td><td>${b}</td></tr>`).join("");
-  // Cloudflare
-  let cfPct = null, stale = false, full = false;
+  const badge = (id, ok, txt) => { $(id).className = "stBadge" + (ok ? " ok" : ""); $(id).textContent = txt; };
+  // --- Cloudflare ---
+  let cfPct = null, stale = false, full = false, cfEnd = 0;
   if (d && d.attendues) {
-    cfPct = d.presentes / d.attendues; full = d.reste === 0 || cfPct >= 0.98;
+    cfPct = d.presentes / d.attendues; full = d.reste === 0;
     stale = !d.dernierPassage || now - d.dernierPassage > 25 * 60e3;
+    const passes = Math.ceil(d.reste / (d.imagesParPassage || 40));
+    cfEnd = full ? 0 : (d.prochainPassage || now) + Math.max(0, passes - 1) * d.cadenceMin * 60e3 + 60e3;
+    badge("stCfBadge", full, full ? "COMPLET" : "PAS COMPLET");
     $("stCfBar").style.width = (cfPct * 100).toFixed(1) + "%";
-    $("stCfNum").textContent = `${d.presentes} / ${d.attendues} images enregistrées (${Math.floor(cfPct * 100)} %)` +
-      (d.reste ? ` · ${d.reste} à venir` : "");
+    $("stCfNum").textContent = `${d.presentes} / ${d.attendues} images des 24 h enregistrées (${pct(d.presentes, d.attendues)})`;
     const H = d.heures || [];
     $("stHours").innerHTML = H.map(([h, ok, want]) =>
       `<u class="${ok >= want ? "ok" : ok ? "part" : ""}" title="${hm(h)} – ${hm(h + 3600e3)} : ${ok} / ${want} images"></u>`).join("");
     $("stH0").textContent = H.length ? dayHm(H[0][0]) : ""; $("stH1").textContent = H.length ? hm(H[H.length - 1][0] + 3600e3) : "";
-    const layers = Object.entries(d.parCouche || {}).map(([k, n]) => `${n} ${LAYER_FR[k] || k}`).join("<br>");
+    const hoursOk = H.filter(h => h[1] >= h[2]).length;
+    const layers = Object.entries(d.parCouche || {}).map(([k, L]) => typeof L === "number" ? `${L} ${LAYER_FR[k] || k}` :
+      `${L.images} ${LAYER_FR[k] || k}${L.octets ? " · " + mo(L.octets) : ""}`).join("<br>");
+    const upToDate = d.plusRecente && d.derniereEumetsat && d.plusRecente >= d.derniereEumetsat;
     $("stCfTab").innerHTML = rows([
-      d.plusRecente && ["Dernière image enregistrée", `${hm(d.plusRecente)} (il y a ${ago(d.plusRecente)})`],
-      d.derniereEumetsat && ["Dernière image publiée par EUMETSAT", hm(d.derniereEumetsat)],
-      d.plusAncienne && ["Plus ancienne gardée", dayHm(d.plusAncienne)],
+      ["État", full ? "✅ complet" : `⏳ pas complet · ${pct(d.presentes, d.attendues)}`],
+      ["Heures complètes", `${hoursOk} / ${H.length}`],
+      ["Images stockées", `${d.stockees} (dont ${d.presentes} dans les 24 h)`],
+      ["Restent à télécharger", full ? "aucune" : `${d.reste} images${d.resteOctets ? ` · environ ${mo(d.resteOctets)}` : ""}`],
+      !full && ["Complet dans", `environ ${dur(cfEnd - now)} (vers ${hm(cfEnd)})`],
+      ["Vitesse du collecteur", `jusqu'à ${d.imagesParPassage || 40} images toutes les ${d.cadenceMin} min`],
+      ["Stockage utilisé", d.octets ? `${mo(d.octets)} / ${mo(d.limiteStockage)} gratuits (${(d.octets / d.limiteStockage * 100).toFixed(1)} %)` : "?"],
+      d.tailleMoyenne && ["Taille moyenne d'une image", `${Math.round(d.tailleMoyenne / 1e3)} Ko`],
       layers && ["Par type", layers],
-      d.octets && ["Place occupée", `${(d.octets / 1e6).toFixed(0)} Mo`],
-      ["Dernier passage du collecteur", d.dernierPassage ? `il y a ${ago(d.dernierPassage)} (toutes les ${d.cadenceMin} min)` : "jamais"],
-      d.enAttente ? ["Pas encore publiées par EUMETSAT", d.enAttente] : null,
+      d.jour && ["Téléchargé aujourd'hui par Cloudflare", `${d.jour.images} images · ${mo(d.jour.octets)}`],
+      d.total && ["Téléchargé au total", `${d.total.images} images · ${mo(d.total.octets)}<br>depuis le ${new Date(d.total.depuis).toLocaleDateString("fr-FR")} ${hm(d.total.depuis)}`],
+      d.plusRecente && ["Dernière image enregistrée", `${hm(d.plusRecente)} (il y a ${ago(d.plusRecente)})`],
+      d.derniereEumetsat && ["Dernière image publiée par EUMETSAT", `${hm(d.derniereEumetsat)} · ${upToDate ? "✅ à jour" : "⏳ en cours"}`],
+      d.delaiMoyen && ["Délai prise de vue → disponible", `environ ${Math.round(d.delaiMoyen / 60e3)} min`],
+      d.plusAncienne && ["Plus ancienne gardée", `${dayHm(d.plusAncienne)} (effacée après ${d.conservationH || 26} h)`],
+      ["Dernier passage du collecteur", d.dernierPassage ? `il y a ${ago(d.dernierPassage)}` +
+        (d.passage ? `<br>+${d.passage.images} images · ${mo(d.passage.octets)} en ${dur(d.passage.dureeMs)}` : "") : "jamais"],
+      d.prochainPassage && ["Prochain passage", `dans ${dur(Math.max(0, d.prochainPassage - now))} (${hm(d.prochainPassage)})`],
+      ["Pas encore publiées par EUMETSAT", d.enAttente || 0],
       ["Introuvables chez EUMETSAT", d.echecs || 0],
-      ["Écritures aujourd'hui", `${d.ecrituresJour} / ${d.limiteEcrituresJour} (offre gratuite)`],
+      ["Écritures aujourd'hui", `${d.ecrituresJour} / ${d.limiteEcrituresJour} gratuites (plafond ${d.plafondEcritures || 900})`],
     ]);
   } else {
+    badge("stCfBadge", false, "");
     $("stCfBar").style.width = "0";
     $("stCfNum").textContent = ST.err ? "État indisponible pour le moment" : d ? "Aucune image enregistrée pour l'instant" : "Chargement…";
     $("stHours").innerHTML = ""; $("stCfTab").innerHTML = "";
   }
-  // Appareil
+  // --- Appareil ---
+  const avg = NET.files >= 5 ? NET.bytes / NET.files : d && d.tailleMoyenne || 150e3;
+  const left = dev ? dev.n - dev.done : 0, devFull = dev && left === 0, speed = netSpeed();
   if (dev) {
-    const p = dev.n ? dev.done / dev.n : 1;
-    $("stDevBar").style.width = (p * 100).toFixed(1) + "%";
-    $("stDevNum").textContent = `${dev.done} / ${dev.n} fichiers déjà téléchargés (${Math.floor(p * 100)} %)`;
-    const e = PREP.on && PREP.eta > 0 && PREP.eta < 3600 ? Math.ceil(PREP.eta) : 0;
+    badge("stDevBadge", devFull, devFull ? "COMPLET" : "PAS COMPLET");
+    $("stDevBar").style.width = (dev.n ? dev.done / dev.n * 100 : 100).toFixed(1) + "%";
+    $("stDevNum").textContent = `${dev.done} / ${dev.n} fichiers des 24 h reçus (${pct(dev.done, dev.n)})`;
+    const e = PREP.on && PREP.eta > 0 && PREP.eta < 3600 ? PREP.eta * 1000 : 0;
+    const src = NET.src, srcTxt = [src.kv && `${src.kv} du stock Cloudflare`, src.cache && `${src.cache} du cache Cloudflare`,
+      src.agences && `${src.agences} des agences (via Cloudflare)`, src.direct && `${src.direct} d'autres sources (photos)`].filter(Boolean).join("<br>");
     $("stDevTab").innerHTML = rows([
-      dev.frN ? ["dont France HD", `${dev.frDone} / ${dev.frN}`] : ["France HD", "pas dans la vue actuelle"],
-      ["Réserve de l'appareil", `${cachedUrls.size + fetchedUrls.size} fichiers`],
-      e ? ["Lecture possible dans", e >= 60 ? `${Math.floor(e / 60)} min ${pad(e % 60, 2)}` : `${e} s`] : null,
+      ["État", devFull ? "✅ complet : lecture immédiate" : `⏳ pas complet · ${pct(dev.done, dev.n)}`],
+      dev.frN ? ["dont France HD", `${dev.frDone} / ${dev.frN} (${pct(dev.frDone, dev.frN)})`] : ["France HD", "pas dans la vue actuelle"],
+      ["Restent à recevoir", devFull ? "aucun" : `${left} fichiers · environ ${mo(left * avg)}`],
+      !devFull && ["Temps pour tout recevoir", speed > 0 ? `environ ${dur(left * avg / speed * 1000)}` : "démarre avec le bouton lecture ▶"],
+      e ? ["Lecture possible dans", dur(e)] : null,
+      ["Vitesse de réception", speed > 0 ? `${mo(speed)}/s` : "en pause (rien à recevoir en ce moment)"],
+      ["Reçu pendant cette visite", `${NET.files} fichiers · ${mo(NET.bytes)}`],
+      srcTxt && ["Provenance (cette visite)", srcTxt],
+      ["Réserve de l'appareil", `${cachedUrls.size + [...fetchedUrls].filter(u => !cachedUrls.has(u)).length} fichiers` +
+        (ST.usage ? ` · ${mo(ST.usage)}` : "") + "<br>gardés 26 h, pour relire sans retélécharger"],
     ]);
   }
-  // Verdict
-  const devPct = dev && dev.n ? dev.done / dev.n : 0, left = dev ? dev.n - dev.done : 0;
+  // --- Verdict ---
   let cls, title, sub;
-  if (devPct >= 1) { cls = "ok"; title = "Vidéo prête : lecture immédiate"; sub = "Toutes les images des 24 h de cette vue sont déjà sur cet appareil."; }
-  else if (d && stale) { cls = "bad"; title = "Le collecteur Cloudflare est en retard";
-    sub = d.dernierPassage ? `Dernier passage il y a ${ago(d.dernierPassage)}. Les images seront demandées directement aux agences, plus lentement.` : ""; }
-  else if (cfPct !== null && full) { cls = "ok"; title = "France HD : les 24 h sont prêtes chez Cloudflare";
-    sub = `${left} fichiers à récupérer sur cet appareil au lancement de la vidéo` + (FR.on ? ", rapidement." : ". Hors de France, ils viennent des agences : un peu plus long."); }
-  else if (cfPct !== null) { cls = "mid"; title = `Cloudflare complète les 24 h : ${Math.floor(cfPct * 100)} % prêtes`;
-    const end = d.dernierPassage + Math.ceil(d.reste / 40) * d.cadenceMin * 60e3;
-    sub = `Complet vers ${hm(Math.max(end, now + 60e3))}. En attendant, les images manquantes viennent d'EUMETSAT, plus lentement.`; }
-  else { cls = "mid"; title = ST.err ? "État de Cloudflare indisponible" : "Vérification…"; sub = left ? `${left} fichiers à télécharger sur cet appareil.` : ""; }
+  if (devFull) { cls = "ok"; title = "Vidéo prête : lecture immédiate"; sub = "Toutes les images des 24 h de cette vue sont déjà sur votre appareil."; }
+  else if (d && d.attendues && stale) { cls = "bad"; title = "Le collecteur Cloudflare est en retard";
+    sub = `Dernier passage il y a ${ago(d.dernierPassage)}. Les images manquantes seront demandées directement à EUMETSAT, plus lentement.`; }
+  else if (cfPct !== null && full) { cls = "ok"; title = "Stock Cloudflare complet : la vidéo France se chargera vite";
+    sub = `${left} fichiers (environ ${mo(left * avg)}) à recevoir sur votre appareil au lancement` +
+      (FR.on ? "." : ". Hors de France, une partie vient des agences : un peu plus long."); }
+  else if (cfPct !== null) { cls = "mid"; title = `Stock Cloudflare pas complet : ${pct(d.presentes, d.attendues)}`;
+    sub = `Complet vers ${hm(cfEnd)}. En attendant, les images manquantes viennent d'EUMETSAT, plus lentement.`; }
+  else { cls = "mid"; title = ST.err ? "État de Cloudflare indisponible" : "Vérification…"; sub = left ? `${left} fichiers à recevoir sur votre appareil.` : ""; }
   $("stVerdict").className = cls; $("stTitle").textContent = title; $("stSub").textContent = sub;
 }
 $("bStore").onclick = () => stMenu(!$("store").classList.contains("open"));
