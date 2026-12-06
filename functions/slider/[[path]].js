@@ -6,7 +6,7 @@
 const UPSTREAM = "https://slider.cira.colostate.edu/data/";
 const ALLOWED = new RegExp(
   "^(json/[a-z0-9-]+/full_disk/geocolor/(?:latest_times|\\d{8}_by_hour)\\.json" +
-  "|imagery/\\d{4}/\\d{2}/\\d{2}/[a-z0-9-]+---full_disk/geocolor/\\d{14}/\\d{2}/\\d{3}_\\d{3}\\.png)$"
+  "|imagery/\\d{4}/\\d{2}/\\d{2}/[a-z0-9-]+---full_disk/(?:geocolor|band_\\d{2})/\\d{14}/\\d{2}/\\d{3}_\\d{3}\\.png)$"
 );
 
 export async function onRequestGet({ request, params, waitUntil }) {

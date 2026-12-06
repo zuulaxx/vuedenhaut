@@ -32,7 +32,8 @@ export async function onRequestGet({ request, waitUntil }) {
     return new Response("Source indisponible", { status: 502 });
   }
   const type = up.headers.get("Content-Type") || "";
-  if (!up.ok || !type.startsWith("image/")) return new Response("Source indisponible", { status: up.ok ? 502 : up.status });
+  if (!up.ok || !type.startsWith("image/"))
+    return new Response("Source indisponible (" + up.status + ")", { status: up.ok ? 502 : up.status, headers: { "Cache-Control": "no-store" } });
 
   // heure pas (encore) disponible : le serveur renvoie l'image par défaut, qu'il ne faut surtout pas garder
   const warning = up.headers.get("Warning") || "";
