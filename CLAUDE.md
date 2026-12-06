@@ -8,7 +8,7 @@
   - Il sert le site : le dossier `public/`, publié tel quel, sans build.
   - Il porte les relais d'images (`src/`).
   - Il lance toutes les 10 min le collecteur des images France.
-- Adresse : `vuedenhaut.<sous-domaine>.workers.dev`.
+- Adresse : https://vuedenhaut.zuulaxx.workers.dev (l'ancien `vuedenhaut.pages.dev` est supprimé).
 - **Publier = pousser sur `main`.** Cloudflare redéploie tout seul.
 - Reste sur l'offre **gratuite** de Cloudflare, sans carte : aucune fonction payante.
 - Ne touche jamais aux autres projets Cloudflare de l'utilisateur (`carbuzen`, `leveretcoucherdusoleil`).
@@ -32,7 +32,7 @@
 
 ## Pré-chargement France (collecteur)
 - `src/collect.js` est lancé toutes les 10 min par le Worker. Il enregistre dans Cloudflare KV (lien `FRKV`, effacement automatique après 26 h) les images France HD des dernières 24 h.
-- Son état est visible à l'adresse `/etat-collecte`.
+- Son état est visible à l'adresse `/etat-collecte` (JSON). Le panneau « Stockage » du site (`stMenu`/`stRender` dans app.js) l'affiche, avec ce qui est déjà sur l'appareil.
 - `src/eum.js` (relais `/eum/wms`) lit KV avant d'aller chez EUMETSAT (en-tête `X-Source: kv`).
 - Les adresses viennent de `src/france.js`, qui doit rester identique à `frUrls()` dans app.js.
 - Offre gratuite, sans carte : 1 000 écritures KV par jour (garde-fou à 900) et 100 000 lectures par jour.

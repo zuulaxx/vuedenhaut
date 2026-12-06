@@ -2466,7 +2466,105 @@ segment("modes", "mode", v => {
 });
 $("bBorders").onclick = e => { state.borders = !state.borders; e.currentTarget.classList.toggle("on", state.borders); overlayDirty = true; };
 $("bIss").onclick = e => { state.iss = !state.iss; e.currentTarget.classList.toggle("on", state.iss); overlayDirty = true; if (state.iss) issUpdate(); };
-$("bSats").onclick = e => { const on = $("sats").classList.toggle("open"); e.currentTarget.classList.toggle("on", on); phMenu(false); };
+$("bSats").onclick = e => { const on = $("sats").classList.toggle("open"); e.currentTarget.classList.toggle("on", on); phMenu(false); stMenu(false); };
+
+/* --- Panneau « Stockage » : ce qui est déjà prêt chez Cloudflare (images France HD gardées 24 h par le
+   collecteur, voir src/collect.js) et sur cet appareil, pour savoir si la vidéo se lira sans attendre. --- */
+const ST = { data: null, err: false, at: 0, timer: null };
+const LAYER_FR = { rgb_truecolour: "couleur", vis06_hrfi: "noir et blanc 500 m", ir105_hrfi: "infrarouge (nuit)" };
+const dayHm = t => (new Date(t).toDateString() === new Date().toDateString() ? "" : "hier ") + hm(t);
+function stMenu(open) {
+  $("store").classList.toggle("open", open);
+  $("bStore").classList.toggle("on", open);
+  clearInterval(ST.timer); ST.timer = null;
+  if (!open) return;
+  $("sats").classList.remove("open"); $("bSats").classList.remove("on");
+  if ($("photos").classList.contains("open")) phMenu(false);
+  stRefresh(true);
+  ST.timer = setInterval(() => stRefresh(false), 5000);
+}
+async function stRefresh(force) {
+  stRender();
+  if (!force && Date.now() - ST.at < 30e3) return;
+  ST.at = Date.now();
+  try {
+    const r = await fetch("/etat-collecte", { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status);
+    ST.data = await r.json(); ST.err = false;
+  } catch (e) { ST.err = true; }
+  stRender();
+}
+// fichiers nécessaires à la vidéo 24 h de la vue actuelle, et ceux déjà présents sur l'appareil
+function stDevice() {
+  if (!state.end) return null;
+  const key = prepKey();
+  if (key !== PREP.key) { PREP.key = key; prepBuild(); }
+  let done = 0;
+  for (const u of PREP.list) if (prepDone(u)) done++;
+  let frN = 0, frDone = 0;
+  if (FR.on) for (const t of MTG.times) for (const u of frUrls(t)) if (u) { frN++; if (prepDone(absUrl(u))) frDone++; }
+  return { n: PREP.list.length, done, frN, frDone };
+}
+function stRender() {
+  if (!$("store").classList.contains("open")) return;
+  const d = ST.data, dev = stDevice(), now = Date.now();
+  const rows = r => r.filter(Boolean).map(([a, b]) => `<tr><td>${a}</td><td>${b}</td></tr>`).join("");
+  // Cloudflare
+  let cfPct = null, stale = false, full = false;
+  if (d && d.attendues) {
+    cfPct = d.presentes / d.attendues; full = d.reste === 0 || cfPct >= 0.98;
+    stale = !d.dernierPassage || now - d.dernierPassage > 25 * 60e3;
+    $("stCfBar").style.width = (cfPct * 100).toFixed(1) + "%";
+    $("stCfNum").textContent = `${d.presentes} / ${d.attendues} images enregistrées (${Math.floor(cfPct * 100)} %)` +
+      (d.reste ? ` · ${d.reste} à venir` : "");
+    const H = d.heures || [];
+    $("stHours").innerHTML = H.map(([h, ok, want]) =>
+      `<u class="${ok >= want ? "ok" : ok ? "part" : ""}" title="${hm(h)} – ${hm(h + 3600e3)} : ${ok} / ${want} images"></u>`).join("");
+    $("stH0").textContent = H.length ? dayHm(H[0][0]) : ""; $("stH1").textContent = H.length ? hm(H[H.length - 1][0] + 3600e3) : "";
+    const layers = Object.entries(d.parCouche || {}).map(([k, n]) => `${n} ${LAYER_FR[k] || k}`).join("<br>");
+    $("stCfTab").innerHTML = rows([
+      d.plusRecente && ["Dernière image enregistrée", `${hm(d.plusRecente)} (il y a ${ago(d.plusRecente)})`],
+      d.derniereEumetsat && ["Dernière image publiée par EUMETSAT", hm(d.derniereEumetsat)],
+      d.plusAncienne && ["Plus ancienne gardée", dayHm(d.plusAncienne)],
+      layers && ["Par type", layers],
+      d.octets && ["Place occupée", `${(d.octets / 1e6).toFixed(0)} Mo`],
+      ["Dernier passage du collecteur", d.dernierPassage ? `il y a ${ago(d.dernierPassage)} (toutes les ${d.cadenceMin} min)` : "jamais"],
+      d.enAttente ? ["Pas encore publiées par EUMETSAT", d.enAttente] : null,
+      ["Introuvables chez EUMETSAT", d.echecs || 0],
+      ["Écritures aujourd'hui", `${d.ecrituresJour} / ${d.limiteEcrituresJour} (offre gratuite)`],
+    ]);
+  } else {
+    $("stCfBar").style.width = "0";
+    $("stCfNum").textContent = ST.err ? "État indisponible pour le moment" : d ? "Aucune image enregistrée pour l'instant" : "Chargement…";
+    $("stHours").innerHTML = ""; $("stCfTab").innerHTML = "";
+  }
+  // Appareil
+  if (dev) {
+    const p = dev.n ? dev.done / dev.n : 1;
+    $("stDevBar").style.width = (p * 100).toFixed(1) + "%";
+    $("stDevNum").textContent = `${dev.done} / ${dev.n} fichiers déjà téléchargés (${Math.floor(p * 100)} %)`;
+    const e = PREP.on && PREP.eta > 0 && PREP.eta < 3600 ? Math.ceil(PREP.eta) : 0;
+    $("stDevTab").innerHTML = rows([
+      dev.frN ? ["dont France HD", `${dev.frDone} / ${dev.frN}`] : ["France HD", "pas dans la vue actuelle"],
+      ["Réserve de l'appareil", `${cachedUrls.size + fetchedUrls.size} fichiers`],
+      e ? ["Lecture possible dans", e >= 60 ? `${Math.floor(e / 60)} min ${pad(e % 60, 2)}` : `${e} s`] : null,
+    ]);
+  }
+  // Verdict
+  const devPct = dev && dev.n ? dev.done / dev.n : 0, left = dev ? dev.n - dev.done : 0;
+  let cls, title, sub;
+  if (devPct >= 1) { cls = "ok"; title = "Vidéo prête : lecture immédiate"; sub = "Toutes les images des 24 h de cette vue sont déjà sur cet appareil."; }
+  else if (d && stale) { cls = "bad"; title = "Le collecteur Cloudflare est en retard";
+    sub = d.dernierPassage ? `Dernier passage il y a ${ago(d.dernierPassage)}. Les images seront demandées directement aux agences, plus lentement.` : ""; }
+  else if (cfPct !== null && full) { cls = "ok"; title = "France HD : les 24 h sont prêtes chez Cloudflare";
+    sub = `${left} fichiers à récupérer sur cet appareil au lancement de la vidéo` + (FR.on ? ", rapidement." : ". Hors de France, ils viennent des agences : un peu plus long."); }
+  else if (cfPct !== null) { cls = "mid"; title = `Cloudflare complète les 24 h : ${Math.floor(cfPct * 100)} % prêtes`;
+    const end = d.dernierPassage + Math.ceil(d.reste / 40) * d.cadenceMin * 60e3;
+    sub = `Complet vers ${hm(Math.max(end, now + 60e3))}. En attendant, les images manquantes viennent d'EUMETSAT, plus lentement.`; }
+  else { cls = "mid"; title = ST.err ? "État de Cloudflare indisponible" : "Vérification…"; sub = left ? `${left} fichiers à télécharger sur cet appareil.` : ""; }
+  $("stVerdict").className = cls; $("stTitle").textContent = title; $("stSub").textContent = sub;
+}
+$("bStore").onclick = () => stMenu(!$("store").classList.contains("open"));
 
 /* --- Photos du jour : menu et bandeau --- */
 function renderPhotos() {
@@ -2482,7 +2580,7 @@ function renderPhotos() {
 }
 function phMenu(open) {
   $("photos").classList.toggle("open", open);
-  if (open) { $("sats").classList.remove("open"); $("bSats").classList.remove("on"); PHOTOS.forEach(phProbe); renderPhotos(); }
+  if (open) { $("sats").classList.remove("open"); $("bSats").classList.remove("on"); stMenu(false); PHOTOS.forEach(phProbe); renderPhotos(); }
   phBarUpdate();
 }
 function phBarUpdate() {
@@ -2532,7 +2630,7 @@ $("hClose").onclick = () => $("help").classList.remove("open");
 $("help").onclick = e => { if (e.target.id === "help") $("help").classList.remove("open"); };
 document.addEventListener("keydown", e => {
   if (e.code === "Space") { e.preventDefault(); $("play").click(); }
-  if (e.code === "Escape") { $("help").classList.remove("open"); if ($("photos").classList.contains("open")) phMenu(false); else if (PH.cur) phSelect(""); }
+  if (e.code === "Escape") { $("help").classList.remove("open"); if ($("store").classList.contains("open")) stMenu(false); else if ($("photos").classList.contains("open")) phMenu(false); else if (PH.cur) phSelect(""); }
   if (PH.cur && (e.code === "ArrowLeft" || e.code === "ArrowRight")) phDay(e.code === "ArrowLeft" ? -1 : 1);
 });
 
@@ -2588,6 +2686,7 @@ glc.addEventListener("pointerdown", e => {
   glc.classList.add("drag"); moved = 0;
   $("sats").classList.remove("open"); $("bSats").classList.remove("on");
   if ($("photos").classList.contains("open")) phMenu(false);
+  if ($("store").classList.contains("open")) stMenu(false);
 });
 glc.addEventListener("pointermove", e => {
   if (!pointers.has(e.pointerId)) return;
