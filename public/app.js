@@ -65,6 +65,7 @@ const state = {
   hours: 24, speed: 24,           // toujours 24 h d'images ; minutes de données par seconde réelle
   playing: true, live: false, t: 0, start: 0, end: 0, rate: 0, buffering: false,
   borders: false, iss: false, active: null, detSats: [], detSlots: [],
+  frOnly: false,                  // mode « France » : seulement la France HD, rien d'autre n'est téléchargé
 };
 const view = { mode: "globe", lat: 46.6 * DEG, lon: 2.5 * DEG, alt: 2.6, k: 0, W: 0, H: 0, dpr: 1, scale: 1, auto: false };
 let dirty = true, overlayDirty = true;
@@ -239,6 +240,7 @@ uniform vec3 uOF;               // fondu vers les photos, nuages gardés par-des
 uniform sampler2D uMk;          // photo satellite du jour : masque de la France (lon/lat linéaires)
 uniform vec4 uClip;             // lon0, lat1, 1/dlon, 1/dlat du masque (radians)
 uniform float uPhM;             // 1 = photo du jour affichée (découpée sur la France)
+uniform float uFrOnly;          // 1 = mode France : noir en dehors de la zone France HD
 in vec2 vUv; out vec4 o;
 const float PI = 3.14159265359;
 bool where(out vec3 P, out float lat, out float lon){
@@ -311,6 +313,11 @@ void main(){
       c = mix(c, p.rgb, p.a * uOF.x * (1.0 - keep) * mk * dn);
     }
   }
+  if (uFrOnly > 0.0) {
+    vec3 P; float lat, lon;
+    vec2 q = where(P, lat, lon) ? vec2((lon - uClip.x) * uClip.z, (uClip.y - lat) * uClip.w) : vec2(-1.0);
+    if (q.x < 0.0 || q.y < 0.0 || q.x > 1.0 || q.y > 1.0) c = vec3(0.0);
+  }
   o = vec4(c, 1.0);
 }`;
 
@@ -351,7 +358,7 @@ gl.uniform1i(gl.getUniformLocation(prog, "uFlow"), 15);
 gl.uniform1f(U.uTan, TAN_HALF);
 gl.useProgram(post);
 for (const n of ["uTex", "uPx", "uAmt", "uRing", "uOR0", "uOR1", "uOM0", "uOM1", "uOL", "uOF", "uMode", "uN", "uE", "uU", "uSun",
-  "uD", "uTan", "uLonC", "uMercC", "uKp", "uRes", "uClip", "uPhM"]) UP[n] = gl.getUniformLocation(post, n);
+  "uD", "uTan", "uLonC", "uMercC", "uKp", "uRes", "uClip", "uPhM", "uFrOnly"]) UP[n] = gl.getUniformLocation(post, n);
 gl.uniform1f(UP.uTan, TAN_HALF);
 gl.uniform1i(UP.uTex, 0);
 gl.uniform1i(gl.getUniformLocation(post, "uO0"), 1);
@@ -475,6 +482,15 @@ function clampView() {
   if (view.mode === "globe") {
     view.lat = clamp(view.lat, -80 * DEG, 80 * DEG);
     view.alt = clamp(view.alt, (view.H / 2) / (TAN_HALF * MAX_SCALE), Math.max(7, fitAlt() * 1.4));
+  } else if (state.frOnly) {
+    // mode France : on ne sort pas de la zone France HD et on ne dézoome pas au-delà de la France entière
+    const fit = frFit();
+    view.k = clamp(view.k, fit.k * 0.9, PH.cur ? 256 * 2 ** (PH.cur.tms + 1) / (2 * Math.PI) : FR_MAX_K);
+    const hx = Math.max(0, (FR_BBOX[2] - FR_BBOX[0]) * DEG / 2 - view.W / 2 / view.k);
+    const m0 = merc(FR_BBOX[1] * DEG), m1 = merc(FR_BBOX[3] * DEG), hy = Math.max(0, (m1 - m0) / 2 - view.H / 2 / view.k);
+    const cx = (FR_BBOX[0] + FR_BBOX[2]) / 2 * DEG, cy = merc(fit.lat);
+    view.lon = clamp(view.lon, cx - hx, cx + hx);
+    view.lat = imerc(clamp(merc(view.lat), cy - hy, cy + hy));
   } else {
     view.k = clamp(view.k, kMin(), PH.cur && inPhotoBox(view.lat, view.lon) ? 256 * 2 ** (PH.cur.tms + 1) / (2 * Math.PI)
       : inFrance(view.lat, view.lon) ? FR_MAX_K : MAX_SCALE);
@@ -1286,6 +1302,7 @@ function detailComplete(s, d) {
 // de l'instant lu en mode 24 h (quelques images derrière, davantage devant, selon la vitesse)
 function wantedTimes(s) {
   const T = s.times;
+  if (state.frOnly && s !== MTG) return new Set();           // mode France : les autres satellites ne servent pas
   if (!streaming()) {
     const lo = state.start - 2 * s.cadence * 60e3;
     return new Set(T.filter(t => t >= lo && t <= state.end));
@@ -1477,7 +1494,7 @@ function planDetail() {
     const mu = (u1 - u0) * 0.07 + 0.002, mv = (v1 - v0) * 0.07 + 0.002;
     plans.push({ s, score, N, rect: [clamp(u0 - mu, 0, 1), clamp(v0 - mv, 0, 1), clamp(u1 + mu, 0, 1), clamp(v1 + mv, 0, 1)] });
   }
-  for (const s of SATS) s.vis = plans.some(p => p.s === s);
+  for (const s of SATS) s.vis = state.frOnly ? s === MTG : plans.some(p => p.s === s);
   const total = plans.reduce((a, p) => a + p.score, 0);
   plans.sort((a, b) => b.score - a.score);
   let chosen = plans.filter(p => p.score > total * 0.04).slice(0, 2);
@@ -1489,8 +1506,9 @@ function planDetail() {
     const [u, v] = p.uv[MTG.idx];
     if (u > R[0] && u < R[2] && v > R[1] && v < R[3]) inFr++;
   }
-  FR.on = !!pm && inFr >= 2 && pm.N > (800 << baseLevel()) * 1.25;
-  if (FR.on) {
+  FR.on = state.frOnly || !!pm && inFr >= 2 && pm.N > (800 << baseLevel()) * 1.25;
+  if (state.frOnly) chosen = [];                             // mode France : la France HD seule, aucune autre image détail
+  else if (FR.on) {
     // l'image détail ordinaire de Meteosat-12 est inutile si la zone regardée est entièrement en France
     const inside = pm.rect[0] >= R[0] && pm.rect[1] >= R[1] && pm.rect[2] <= R[2] && pm.rect[3] <= R[3];
     chosen = chosen.filter(p => !(p.s === MTG && inside)).slice(0, 1);
@@ -2286,6 +2304,7 @@ function draw() {
   const relief = o1 && !o1.ph ? smooth(GROUND_IN, GROUND_IN * 1.6, gs * view.dpr) : 0;
   gl.uniform3f(UP.uOF, o1 ? orthoFade() : 0, o1 && o1.ph ? 0 : 1 - smooth(ORTHO_FULL, CLOUD_OUT, gs), relief);
   gl.uniform1f(UP.uPhM, PH.cur && PH.mask ? 1 : 0);
+  gl.uniform1f(UP.uFrOnly, state.frOnly ? 1 : 0);
   gl.uniform4f(UP.uClip, FR_BBOX[0] * DEG, FR_BBOX[3] * DEG, 1 / ((FR_BBOX[2] - FR_BBOX[0]) * DEG), 1 / ((FR_BBOX[3] - FR_BBOX[1]) * DEG));
   gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, PH.mask || blank);
   gl.uniform1i(UP.uMode, view.mode === "globe" ? 0 : 1);
@@ -2496,6 +2515,8 @@ function segment(id, attr, cb) {
 }
 segment("spd", "s", v => { state.speed = +v; });
 segment("modes", "mode", v => {
+  if (v === "france") { if (!state.frOnly) setFranceOnly(true); return; }
+  if (state.frOnly) { state.frOnly = false; PREP.key = ""; if (v === "flat") { setMode("flat", false); onViewChange(); planDetail(); return; } }
   if (view.mode === v) return;
   const s = groundScale();
   setMode(v, false);
@@ -2709,6 +2730,26 @@ function phBarUpdate() {
     ` · passage ${p.pass} · ${p.res}/pixel</span>`;
   $("phNext").disabled = PH.date >= PH.latest[p.id];
 }
+// Cadrage de toute la France métropolitaine, dans l'espace libre entre les boutons du haut et la barre du bas
+let frFitCache = null;
+function frFit(fresh) {
+  if (frFitCache && !fresh && frFitCache.W === view.W && frFitCache.H === view.H) return frFitCache;
+  const top = $("tools").getBoundingClientRect().bottom + 8, bot = $("bar").getBoundingClientRect().top - (MOBILE || view.W < 640 ? 64 : 48);
+  const m0 = merc(41.3 * DEG), m1 = merc(51.15 * DEG);
+  const k = Math.min(view.W * 0.94 / (15.2 * DEG), Math.max(100, bot - top) * 0.96 / (m1 - m0));
+  return frFitCache = { W: view.W, H: view.H, k, lon: 2.4 * DEG, lat: imerc((m0 + m1) / 2 + ((top + bot) / 2 - view.H / 2) / k) };
+}
+// Mode « France » : la carte reste sur la France et seules ses images HD sont téléchargées
+function setFranceOnly(on) {
+  state.frOnly = on;
+  if (on) {
+    const fit = frFit(true);
+    setMode("flat", false);
+    view.k = fit.k; view.lon = fit.lon; view.lat = fit.lat;
+  }
+  PREP.key = "";
+  onViewChange(); planDetail();
+}
 async function phSelect(id) {
   phMenu(false);
   const p = PHOTOS.find(x => x.id === id);
@@ -2718,14 +2759,10 @@ async function phSelect(id) {
     if (!d) return;
     PH.cur = p; PH.date = d;
     // cadrer toute la France métropolitaine (sauf si on regarde déjà de plus près)
-    // (dans l'espace libre entre les boutons du haut et la barre du bas)
-    const top = $("tools").getBoundingClientRect().bottom + 8, bot = $("bar").getBoundingClientRect().top - (MOBILE || view.W < 640 ? 64 : 48);
-    const m0 = merc(41.3 * DEG), m1 = merc(51.15 * DEG);
-    const fitK = Math.min(view.W * 0.94 / (15.2 * DEG), Math.max(100, bot - top) * 0.96 / (m1 - m0));
-    if (!(view.mode === "flat" && inPhotoBox(view.lat, view.lon) && view.k >= fitK * 0.9)) {
+    const fit = frFit(true);
+    if (!(view.mode === "flat" && inPhotoBox(view.lat, view.lon) && view.k >= fit.k * 0.9)) {
       setMode("flat", false);
-      view.k = fitK; view.lon = 2.4 * DEG;
-      view.lat = imerc((m0 + m1) / 2 + ((top + bot) / 2 - view.H / 2) / view.k);
+      view.k = fit.k; view.lon = fit.lon; view.lat = fit.lat;
     }
   }
   orthoSlots.splice(0).forEach(freeOrtho);
@@ -2794,7 +2831,7 @@ function zoomAt(factor, cx, cy) {
 }
 function setMode(m, auto) {
   view.mode = m; view.auto = auto;
-  $("modes").querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.mode === m));
+  $("modes").querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.mode === (state.frOnly ? "france" : m)));
   dirty = overlayDirty = true;
 }
 glc.addEventListener("pointerdown", e => {
