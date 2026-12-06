@@ -212,8 +212,11 @@
     #next { font-size: 11.5px; }
     #photoNote { bottom: calc(132px + var(--sb)); font-size: 10.5px; white-space: normal; text-align: center; width: max-content; max-width: calc(100% - 20px); }
     #tools { top: calc(94px + var(--st)); left: calc(var(--gap) + var(--sl)); right: calc(var(--gap) + var(--sr)); justify-content: space-between; }
-    #tools .seg { flex: 1.4; }
-    #tools > .btn { flex: 1; padding: 7px 6px; }
+    #tools { gap: 2px; }
+    #tools .sep { display: none; }
+    #tools .seg { flex: none; }
+    #tools .seg .btn { padding: 5px 6px; font-size: 12px; flex: none; }
+    #tools > .btn { flex: 1 1 0; padding: 7px 2px; min-width: 0; }
     .btn .lbl { display: none; }
     #sats { top: calc(144px + var(--st)); left: calc(var(--gap) + var(--sl)); right: calc(var(--gap) + var(--sr)); width: auto; }
     #photos { top: calc(144px + var(--st)); left: calc(var(--gap) + var(--sl)); right: calc(var(--gap) + var(--sr)); width: auto; }
@@ -256,6 +259,7 @@
   <div class="seg" id="modes">
     <button class="btn on" data-mode="globe">Globe</button>
     <button class="btn" data-mode="flat">Carte</button>
+    <button class="btn" data-mode="france" title="France seulement : uniquement les images HD de la France, rien d'autre n'est téléchargé (plus léger pour les appareils modestes)">France</button>
   </div>
   <div class="sep"></div>
   <button class="btn" id="bBorders" title="Frontières">
@@ -338,6 +342,9 @@
       Meteosat-12, le site combine en direct l'image couleur (2 km) avec l'image noir et blanc à 500 m prise au
       même instant : les couleurs de l'une, la finesse de l'autre. L'indicateur « Netteté » montre le chargement.
       Le zoom s'arrête à la finesse du satellite : au-delà, il n'y a plus rien de vrai à montrer.</p>
+    <p><b>Bouton France :</b> n'affiche que la France, en haute définition (la zone de l'image France HD, le reste est
+      en noir). Seules ces images sont téléchargées, pas celles des autres satellites : plus léger et plus rapide pour
+      les appareils modestes ou les petites connexions. Globe ou Carte pour revenir à la Terre entière.</p>
     <p><b>Direct et 24 h :</b> le site garde les 24 dernières heures. Le bouton <b>Direct</b> affiche la dernière
       image reçue et la remplace dès qu'une nouvelle arrive ; le bouton lecture rejoue les 24 h, et la barre permet
       d'aller à n'importe quel instant.</p>

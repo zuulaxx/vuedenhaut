@@ -65,6 +65,7 @@ const state = {
   hours: 24, speed: 24,           // toujours 24 h d'images ; minutes de données par seconde réelle
   playing: true, live: false, t: 0, start: 0, end: 0, rate: 0, buffering: false,
   borders: false, iss: false, active: null, detSats: [], detSlots: [],
+  frOnly: false,                  // mode « France » : seulement la France HD, rien d'autre n'est téléchargé
 };
 const view = { mode: "globe", lat: 46.6 * DEG, lon: 2.5 * DEG, alt: 2.6, k: 0, W: 0, H: 0, dpr: 1, scale: 1, auto: false };
 let dirty = true, overlayDirty = true;
@@ -239,6 +240,7 @@ uniform vec3 uOF;               // fondu vers les photos, nuages gardés par-des
 uniform sampler2D uMk;          // photo satellite du jour : masque de la France (lon/lat linéaires)
 uniform vec4 uClip;             // lon0, lat1, 1/dlon, 1/dlat du masque (radians)
 uniform float uPhM;             // 1 = photo du jour affichée (découpée sur la France)
+uniform float uFrOnly;          // 1 = mode France : noir en dehors de la zone France HD
 in vec2 vUv; out vec4 o;
 const float PI = 3.14159265359;
 bool where(out vec3 P, out float lat, out float lon){
@@ -311,6 +313,11 @@ void main(){
       c = mix(c, p.rgb, p.a * uOF.x * (1.0 - keep) * mk * dn);
     }
   }
+  if (uFrOnly > 0.0) {
+    vec3 P; float lat, lon;
+    vec2 q = where(P, lat, lon) ? vec2((lon - uClip.x) * uClip.z, (uClip.y - lat) * uClip.w) : vec2(-1.0);
+    if (q.x < 0.0 || q.y < 0.0 || q.x > 1.0 || q.y > 1.0) c = vec3(0.0);
+  }
   o = vec4(c, 1.0);
 }`;
 
@@ -351,7 +358,7 @@ gl.uniform1i(gl.getUniformLocation(prog, "uFlow"), 15);
 gl.uniform1f(U.uTan, TAN_HALF);
 gl.useProgram(post);
 for (const n of ["uTex", "uPx", "uAmt", "uRing", "uOR0", "uOR1", "uOM0", "uOM1", "uOL", "uOF", "uMode", "uN", "uE", "uU", "uSun",
-  "uD", "uTan", "uLonC", "uMercC", "uKp", "uRes", "uClip", "uPhM"]) UP[n] = gl.getUniformLocation(post, n);
+  "uD", "uTan", "uLonC", "uMercC", "uKp", "uRes", "uClip", "uPhM", "uFrOnly"]) UP[n] = gl.getUniformLocation(post, n);
 gl.uniform1f(UP.uTan, TAN_HALF);
 gl.uniform1i(UP.uTex, 0);
 gl.uniform1i(gl.getUniformLocation(post, "uO0"), 1);
@@ -475,6 +482,15 @@ function clampView() {
   if (view.mode === "globe") {
     view.lat = clamp(view.lat, -80 * DEG, 80 * DEG);
     view.alt = clamp(view.alt, (view.H / 2) / (TAN_HALF * MAX_SCALE), Math.max(7, fitAlt() * 1.4));
+  } else if (state.frOnly) {
+    // mode France : on ne sort pas de la zone France HD et on ne dézoome pas au-delà de la France entière
+    const fit = frFit();
+    view.k = clamp(view.k, fit.k * 0.9, PH.cur ? 256 * 2 ** (PH.cur.tms + 1) / (2 * Math.PI) : FR_MAX_K);
+    const hx = Math.max(0, (FR_BBOX[2] - FR_BBOX[0]) * DEG / 2 - view.W / 2 / view.k);
+    const m0 = merc(FR_BBOX[1] * DEG), m1 = merc(FR_BBOX[3] * DEG), hy = Math.max(0, (m1 - m0) / 2 - view.H / 2 / view.k);
+    const cx = (FR_BBOX[0] + FR_BBOX[2]) / 2 * DEG, cy = merc(fit.lat);
+    view.lon = clamp(view.lon, cx - hx, cx + hx);
+    view.lat = imerc(clamp(merc(view.lat), cy - hy, cy + hy));
   } else {
     view.k = clamp(view.k, kMin(), PH.cur && inPhotoBox(view.lat, view.lon) ? 256 * 2 ** (PH.cur.tms + 1) / (2 * Math.PI)
       : inFrance(view.lat, view.lon) ? FR_MAX_K : MAX_SCALE);
@@ -1163,16 +1179,21 @@ async function loadBase(s, img, level) {
     let tex, lumP;
     if (s.kind === "wms") {
       const [w, h] = [800 << level, 810 << level];
-      const bmp = await fetchBitmap(baseUrls(s, img.t, level)[0]);
-      if (!img.checked && looksBroken(s, [{ b: bmp, x: 0, y: 0, w: 1, h: 1 }])) { bmp.close(); throw new Error("abîmée"); }
+      // image couleur absente chez EUMETSAT (cela arrive la nuit sur l'Europe) : on montre l'infrarouge seul,
+      // pris au même instant, plutôt que de sauter ce moment
+      let bmp = await fetchBitmap(baseUrls(s, img.t, level)[0]).catch(e => e), irOnly = false;
       const irB = await fetchBitmap(baseUrls(s, img.t, level)[1]).catch(() => null);
+      if (bmp instanceof Error) {
+        if (!irB) throw bmp;
+        bmp = await createImageBitmap(blackCanvas()); irOnly = true;
+      } else if (!img.checked && looksBroken(s, [{ b: bmp, x: 0, y: 0, w: 1, h: 1 }])) { bmp.close(); irB?.close(); throw new Error("abîmée"); }
       await uploadSlot();
       tex = makeTexture(w, h);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
       bmp.close();
       const irT = irB && gfTex(0, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, irB, false);
       if (irB) irB.close();
-      tex = nightMix(tex, w, h, irT, [1, 1, 0, 0], s, [0, 0, 1, 1], img.t);
+      tex = nightMix(tex, w, h, irT, [1, 1, 0, 0], s, [0, 0, 1, 1], img.t, irOnly);
     } else {
       const n = 1 << level, dir = sliderDir(s, img.t, level), jobs = [];
       for (let r = 0; r < n; r++) for (let c = 0; c < n; c++)
@@ -1281,6 +1302,7 @@ function detailComplete(s, d) {
 // de l'instant lu en mode 24 h (quelques images derrière, davantage devant, selon la vitesse)
 function wantedTimes(s) {
   const T = s.times;
+  if (state.frOnly && s !== MTG) return new Set();           // mode France : les autres satellites ne servent pas
   if (!streaming()) {
     const lo = state.start - 2 * s.cadence * 60e3;
     return new Set(T.filter(t => t >= lo && t <= state.end));
@@ -1472,7 +1494,7 @@ function planDetail() {
     const mu = (u1 - u0) * 0.07 + 0.002, mv = (v1 - v0) * 0.07 + 0.002;
     plans.push({ s, score, N, rect: [clamp(u0 - mu, 0, 1), clamp(v0 - mv, 0, 1), clamp(u1 + mu, 0, 1), clamp(v1 + mv, 0, 1)] });
   }
-  for (const s of SATS) s.vis = plans.some(p => p.s === s);
+  for (const s of SATS) s.vis = state.frOnly ? s === MTG : plans.some(p => p.s === s);
   const total = plans.reduce((a, p) => a + p.score, 0);
   plans.sort((a, b) => b.score - a.score);
   let chosen = plans.filter(p => p.score > total * 0.04).slice(0, 2);
@@ -1484,8 +1506,9 @@ function planDetail() {
     const [u, v] = p.uv[MTG.idx];
     if (u > R[0] && u < R[2] && v > R[1] && v < R[3]) inFr++;
   }
-  FR.on = !!pm && inFr >= 2 && pm.N > (800 << baseLevel()) * 1.25;
-  if (FR.on) {
+  FR.on = state.frOnly || !!pm && inFr >= 2 && pm.N > (800 << baseLevel()) * 1.25;
+  if (state.frOnly) chosen = [];                             // mode France : la France HD seule, aucune autre image détail
+  else if (FR.on) {
     // l'image détail ordinaire de Meteosat-12 est inutile si la zone regardée est entièrement en France
     const inside = pm.rect[0] >= R[0] && pm.rect[1] >= R[1] && pm.rect[2] <= R[2] && pm.rect[3] <= R[3];
     chosen = chosen.filter(p => !(p.s === MTG && inside)).slice(0, 1);
@@ -1591,9 +1614,14 @@ async function frFetch(t) {
   rec.state = "loading"; FR.raw.set(t, rec); FR.loading++;
   try {
     const [uGeo, uPan, uIr] = frUrls(t);
-    const [geo, pan, ir] = await Promise.all([fetchBlob(uGeo),
+    const [geo, pan, ir] = await Promise.all([fetchBlob(uGeo).catch(e => e),
       uPan ? fetchBlob(uPan).catch(() => null) : null, uIr ? fetchBlob(uIr).catch(() => null) : null]);
-    Object.assign(rec, { geo, pan, ir, state: "ok" });
+    // Image couleur absente chez EUMETSAT (il arrive qu'elle ne soit pas publiée la nuit) : la nuit, seul
+    // l'infrarouge montre les nuages de toute façon. On garde la HD avec l'infrarouge seul.
+    if (geo instanceof Error) {
+      if (!ir) throw geo;
+      Object.assign(rec, { geo: null, pan, ir, state: "ok" });
+    } else Object.assign(rec, { geo, pan, ir, state: "ok" });
   } catch (e) {
     rec.state = "fail"; rec.tries++; rec.retryAt = Date.now() + 20e3;
   } finally {
@@ -1621,18 +1649,20 @@ function frTextures() {
   const next = [...want].filter(t => frRawOk(t) && !FR.imgs.has(t)).sort((a, b) => urgency(a) - urgency(b));
   while (FR.busy < 2 && next.length) frProcess(next.shift());
 }
+const blackCanvas = () => { const c = new OffscreenCanvas(64, 60), x = c.getContext("2d"); x.fillStyle = "#000"; x.fillRect(0, 0, 64, 60); return c; };
 async function frProcess(t) {
   const raw = FR.raw.get(t), rec = { t, tex: null, loading: true };
   FR.imgs.set(t, rec); FR.busy++;
   let bm = [];
   try {
-    bm = await Promise.all([createImageBitmap(raw.geo), raw.pan && createImageBitmap(raw.pan), raw.ir && createImageBitmap(raw.ir)]);
+    bm = await Promise.all([raw.geo ? createImageBitmap(raw.geo) : createImageBitmap(blackCanvas()),
+      raw.pan && createImageBitmap(raw.pan), raw.ir && createImageBitmap(raw.ir)]);
     const lumP = luminanceAsync([{ b: bm[0], x: 0, y: 0, w: 1, h: 1 }], FR.w, FR.h);
     await uploadSlot();
     if (FR.imgs.get(t) !== rec) return;
     let tex = await frSharpen(bm[0], bm[1], bm[2]);
     const irT = bm[2] && gfTex(0, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bm[2], false);
-    tex = nightMix(tex, FR.w, FR.h, irT, [1, 1, 0, 0], MTG, FR.rect, t);
+    tex = nightMix(tex, FR.w, FR.h, irT, [1, 1, 0, 0], MTG, FR.rect, t, !raw.geo);
     rec.lum = await lumP;
     if (FR.imgs.get(t) !== rec) { gl.deleteTexture(tex); return; }
     rec.tex = tex; dirty = true;
@@ -1790,7 +1820,8 @@ void main(){
   float sd = dot(P, uSun);
   // l'image couleur n'a plus de données quand le soleil est à moins de ~3° au-dessus de l'horizon (EUMETSAT la laisse
   // en blanc, le CIRA y pose ses lumières de villes) : en dessous de 3,4°, infrarouge seul ; au-dessus de 7°, couleur seule
-  float dw = smoothstep(0.06, 0.12, sd);
+  // uIrK.x = 2 : image couleur absente chez EUMETSAT, image infrarouge seule partout
+  float dw = uIrK.x > 1.5 ? 0.0 : smoothstep(0.06, 0.12, sd);
   vec3 night = vec3(0.0);
   if (uIrK.x > 0.5 && dw < 1.0) {
     vec3 ir = textureLod(uIr, q * uIrMap.xy + uIrMap.zw, 0.0).rgb;
@@ -1803,7 +1834,7 @@ void main(){
 }`;
 let NM = null;
 // dayTex (W x H, couvrant la zone `rect` de l'image entière du satellite s) -> nouvelle texture jour / nuit
-function nightMix(dayTex, W, H, irTex, irMap, s, rect, t) {
+function nightMix(dayTex, W, H, irTex, irMap, s, rect, t, irOnly = false) {
   if (!NM) {
     NM = gfProgram(NIGHT_FS, ["uDay", "uIr", "uSize", "uRect", "uGeo", "uScl", "uIrMap", "uSun", "uIrK"]);
     NM.fb = gl.createFramebuffer();
@@ -1818,7 +1849,7 @@ function nightMix(dayTex, W, H, irTex, irMap, s, rect, t) {
   gl.uniform4fv(NM.u.uScl, scl.subarray(i, i + 4));
   gl.uniform4fv(NM.u.uIrMap, irMap);
   gl.uniform3fv(NM.u.uSun, sunVector(t));
-  gl.uniform3f(NM.u.uIrK, irTex ? 1 : 0, s.irLvl[0], s.irLvl[1]);
+  gl.uniform3f(NM.u.uIrK, irTex ? (irOnly ? 2 : 1) : 0, s.irLvl[0], s.irLvl[1]);
   gl.bindFramebuffer(gl.FRAMEBUFFER, NM.fb);
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, out, 0);
   gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
@@ -2273,6 +2304,7 @@ function draw() {
   const relief = o1 && !o1.ph ? smooth(GROUND_IN, GROUND_IN * 1.6, gs * view.dpr) : 0;
   gl.uniform3f(UP.uOF, o1 ? orthoFade() : 0, o1 && o1.ph ? 0 : 1 - smooth(ORTHO_FULL, CLOUD_OUT, gs), relief);
   gl.uniform1f(UP.uPhM, PH.cur && PH.mask ? 1 : 0);
+  gl.uniform1f(UP.uFrOnly, state.frOnly ? 1 : 0);
   gl.uniform4f(UP.uClip, FR_BBOX[0] * DEG, FR_BBOX[3] * DEG, 1 / ((FR_BBOX[2] - FR_BBOX[0]) * DEG), 1 / ((FR_BBOX[3] - FR_BBOX[1]) * DEG));
   gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, PH.mask || blank);
   gl.uniform1i(UP.uMode, view.mode === "globe" ? 0 : 1);
@@ -2483,6 +2515,8 @@ function segment(id, attr, cb) {
 }
 segment("spd", "s", v => { state.speed = +v; });
 segment("modes", "mode", v => {
+  if (v === "france") { if (!state.frOnly) setFranceOnly(true); return; }
+  if (state.frOnly) { state.frOnly = false; PREP.key = ""; if (v === "flat") { setMode("flat", false); onViewChange(); planDetail(); return; } }
   if (view.mode === v) return;
   const s = groundScale();
   setMode(v, false);
@@ -2620,7 +2654,7 @@ function stRender() {
         (d.passage ? `<br>+${d.passage.images} images · ${mo(d.passage.octets)} en ${dur(d.passage.dureeMs)}` : "") : "jamais"],
       d.prochainPassage && ["Prochain passage", `dans ${dur(Math.max(0, d.prochainPassage - now))} (${hm(d.prochainPassage)})`],
       ["Pas encore publiées par EUMETSAT", d.enAttente || 0],
-      ["Introuvables chez EUMETSAT", d.echecs || 0],
+      ["Introuvables chez EUMETSAT", d.echecs ? `${d.echecs}<br>jamais publiées par EUMETSAT ; la nuit, le site<br>utilise alors l'infrarouge seul` : 0],
       ["Écritures aujourd'hui", `${d.ecrituresJour} / ${d.limiteEcrituresJour} gratuites (plafond ${d.plafondEcritures || 900})`],
     ]);
   } else {
@@ -2696,6 +2730,26 @@ function phBarUpdate() {
     ` · passage ${p.pass} · ${p.res}/pixel</span>`;
   $("phNext").disabled = PH.date >= PH.latest[p.id];
 }
+// Cadrage de toute la France métropolitaine, dans l'espace libre entre les boutons du haut et la barre du bas
+let frFitCache = null;
+function frFit(fresh) {
+  if (frFitCache && !fresh && frFitCache.W === view.W && frFitCache.H === view.H) return frFitCache;
+  const top = $("tools").getBoundingClientRect().bottom + 8, bot = $("bar").getBoundingClientRect().top - (MOBILE || view.W < 640 ? 64 : 48);
+  const m0 = merc(41.3 * DEG), m1 = merc(51.15 * DEG);
+  const k = Math.min(view.W * 0.94 / (15.2 * DEG), Math.max(100, bot - top) * 0.96 / (m1 - m0));
+  return frFitCache = { W: view.W, H: view.H, k, lon: 2.4 * DEG, lat: imerc((m0 + m1) / 2 + ((top + bot) / 2 - view.H / 2) / k) };
+}
+// Mode « France » : la carte reste sur la France et seules ses images HD sont téléchargées
+function setFranceOnly(on) {
+  state.frOnly = on;
+  if (on) {
+    const fit = frFit(true);
+    setMode("flat", false);
+    view.k = fit.k; view.lon = fit.lon; view.lat = fit.lat;
+  }
+  PREP.key = "";
+  onViewChange(); planDetail();
+}
 async function phSelect(id) {
   phMenu(false);
   const p = PHOTOS.find(x => x.id === id);
@@ -2705,14 +2759,10 @@ async function phSelect(id) {
     if (!d) return;
     PH.cur = p; PH.date = d;
     // cadrer toute la France métropolitaine (sauf si on regarde déjà de plus près)
-    // (dans l'espace libre entre les boutons du haut et la barre du bas)
-    const top = $("tools").getBoundingClientRect().bottom + 8, bot = $("bar").getBoundingClientRect().top - (MOBILE || view.W < 640 ? 64 : 48);
-    const m0 = merc(41.3 * DEG), m1 = merc(51.15 * DEG);
-    const fitK = Math.min(view.W * 0.94 / (15.2 * DEG), Math.max(100, bot - top) * 0.96 / (m1 - m0));
-    if (!(view.mode === "flat" && inPhotoBox(view.lat, view.lon) && view.k >= fitK * 0.9)) {
+    const fit = frFit(true);
+    if (!(view.mode === "flat" && inPhotoBox(view.lat, view.lon) && view.k >= fit.k * 0.9)) {
       setMode("flat", false);
-      view.k = fitK; view.lon = 2.4 * DEG;
-      view.lat = imerc((m0 + m1) / 2 + ((top + bot) / 2 - view.H / 2) / view.k);
+      view.k = fit.k; view.lon = fit.lon; view.lat = fit.lat;
     }
   }
   orthoSlots.splice(0).forEach(freeOrtho);
@@ -2781,7 +2831,7 @@ function zoomAt(factor, cx, cy) {
 }
 function setMode(m, auto) {
   view.mode = m; view.auto = auto;
-  $("modes").querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.mode === m));
+  $("modes").querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.mode === (state.frOnly ? "france" : m)));
   dirty = overlayDirty = true;
 }
 glc.addEventListener("pointerdown", e => {
