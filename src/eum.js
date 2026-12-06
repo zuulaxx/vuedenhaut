@@ -1,17 +1,17 @@
-// Cloudflare Pages Function : relais des images WMS d'EUMETSAT (view.eumetsat.int).
+// Relais des images WMS d'EUMETSAT (view.eumetsat.int).
 // EUMETSAT met 2 à 4 s à fabriquer chaque image et n'en accepte que 8 à la fois par visiteur : en gardant
 // les images en cache dans le réseau Cloudflare, chaque image n'est fabriquée qu'une fois pour tous les visiteurs.
 // Seules les images horodatées (qui ne changent jamais) passent par ici, avec des paramètres vérifiés.
-// Images France HD : le collecteur (collector/) les enregistre à l'avance dans Cloudflare KV (lien FRKV) ;
+// Images France HD : le collecteur (collect.js) les enregistre à l'avance dans Cloudflare KV (lien FRKV) ;
 // elles sont alors servies tout de suite, sans attendre EUMETSAT.
 
-import { canonicalQs, isFrQuery } from "../../shared/france.js";
+import { canonicalQs, isFrQuery } from "./france.js";
 
 const UPSTREAM = "https://view.eumetsat.int/geoserver/wms";
 const LAYER = /^[a-z0-9_]+:[a-z0-9_]+$/;
 const NUM = /^-?\d+(\.\d+)?$/;
 
-export async function onRequestGet({ request, env, waitUntil }) {
+export async function wms(request, env, waitUntil) {
   const q = new URL(request.url).searchParams;
   const layers = q.get("layers") || "", fmt = q.get("format") || "", time = q.get("time") || "";
   const bbox = (q.get("bbox") || "").split(","), w = +q.get("width"), h = +q.get("height");

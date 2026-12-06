@@ -1,5 +1,5 @@
 // Images France HD (Meteosat-12) : mêmes adresses que frUrls() dans public/app.js.
-// Partagé par le relais du site (functions/eum/wms.js) et le collecteur (collector/), qui garde ces images
+// Partagé par le relais du site (eum.js) et le collecteur (collect.js), qui garde ces images
 // prêtes dans Cloudflare KV pendant 24 h. Si l'on change frUrls() côté site, il faut changer ce fichier aussi.
 
 const DEG = Math.PI / 180;

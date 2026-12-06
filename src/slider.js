@@ -1,4 +1,4 @@
-// Cloudflare Pages Function : relais des images GeoColor du CIRA (slider.cira.colostate.edu).
+// Relais des images GeoColor du CIRA (slider.cira.colostate.edu).
 // Le site du CIRA n'autorise pas les pages web à lire ses images directement (pas d'en-tête CORS) :
 // cette fonction les récupère et les garde en cache dans le réseau Cloudflare, au plus près des visiteurs.
 // Les images sont horodatées et ne changent jamais : une fois en cache, le CIRA n'est plus sollicité.
@@ -9,8 +9,7 @@ const ALLOWED = new RegExp(
   "|imagery/\\d{4}/\\d{2}/\\d{2}/[a-z0-9-]+---full_disk/(?:geocolor|band_\\d{2})/\\d{14}/\\d{2}/\\d{3}_\\d{3}\\.png)$"
 );
 
-export async function onRequestGet({ request, params, waitUntil }) {
-  const path = [].concat(params.path || []).join("/");
+export async function slider(request, path, waitUntil) {
   if (!ALLOWED.test(path)) return new Response("Introuvable", { status: 404 });
 
   const isJson = path.endsWith(".json");

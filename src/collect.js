@@ -1,11 +1,11 @@
 // Collecteur Vue d'en haut : toutes les 10 minutes, même sans visiteur, télécharge chez EUMETSAT les images
 // France HD des dernières 24 h qui manquent et les garde dans Cloudflare KV (effacées toutes seules après 26 h).
-// Le relais du site (functions/eum/wms.js) les sert ensuite directement aux visiteurs.
+// Le relais du site (eum.js) les sert ensuite directement aux visiteurs.
 //
 // Offre gratuite de Cloudflare : 1 000 écritures KV par jour, 50 téléchargements par exécution.
 // Environ 300 à 450 images France par jour : on reste dessous, avec un garde-fou au cas où.
 
-import { frQueries, FR_LAYERS } from "../../shared/france.js";
+import { frQueries, FR_LAYERS } from "./france.js";
 
 const EUM = "https://view.eumetsat.int/geoserver";
 const KEEP_MS = 24 * 3600e3;             // fenêtre de la vidéo du site
@@ -15,17 +15,12 @@ const CONC = 6;                          // en parallèle (EUMETSAT en accepte 8
 const MAX_WRITES_DAY = 900;              // garde-fou sous la limite gratuite de 1 000
 const INDEX = "_index";
 
-export default {
-  async scheduled(event, env, ctx) {
-    ctx.waitUntil(collect(env));
-  },
-  // état lisible dans un navigateur (aucune action)
-  async fetch(request, env) {
-    const idx = await env.FRKV.get(INDEX, { type: "json" }) || {};
-    const n = Object.keys(idx.items || {}).length;
-    return Response.json({ images: n, jour: idx.day, ecritures: idx.writes, derniere: idx.last });
-  },
-};
+// état du collecteur (adresse /etat-collecte du site)
+export async function status(env) {
+  const idx = await env.FRKV.get(INDEX, { type: "json" }) || {};
+  return Response.json({ images: Object.keys(idx.items || {}).length, jour: idx.day, ecritures: idx.writes,
+    derniere: idx.last, reste: idx.reste }, { headers: { "Cache-Control": "no-store" } });
+}
 
 async function times() {
   const [ws, name] = FR_LAYERS.geo.split(":");
@@ -44,7 +39,7 @@ function parseDur(s) {
   return m ? ((+m[1] || 0) * 60 + (+m[2] || 10)) * 60e3 : 600e3;
 }
 
-async function collect(env) {
+export async function collect(env) {
   const now = Date.now(), today = new Date(now).toISOString().slice(0, 10);
   const idx = await env.FRKV.get(INDEX, { type: "json" }) || {};
   const items = idx.items || {}, fails = idx.fails || {};
