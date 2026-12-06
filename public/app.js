@@ -1333,11 +1333,17 @@ function reconcile() {
 
 function updateLoaded() {
   let total = 0, ok = 0, dt = 0, dok = 0;
+  const per = [];
   for (const s of SATS) {
     for (const img of s.imgs.values()) { total++; if (img.tex) ok++; }
     const d = s.detNext || s.det;
-    if (d && state.detSats.includes(s)) for (const t of s.imgs.keys()) { dt++; if (d.imgs.get(t)?.tex) dok++; }
+    if (d && state.detSats.includes(s)) {
+      let a = 0, b = 0;
+      for (const t of s.imgs.keys()) { b++; if (d.imgs.get(t)?.tex) a++; }
+      dt += b; dok += a; per.push({ name: s.name, ok: a, n: b });
+    }
   }
+  HDI.sat = { ok: dok, n: dt, per, inMem: total };
   const lb = $("loaded");
   lb.style.background = "";
   if (PREP.on && PREP.byT.size && state.end > state.start) {      // vidéo préparée : partie des 24 h déjà téléchargée
@@ -1374,6 +1380,7 @@ function updateLoaded() {
   if (MTG.times.length) {
     const n = MTG.times.filter(t => frRawOk(t) || frRawDead(t)).length;
     hdFr = n < MTG.times.length ? Math.round(100 * n / MTG.times.length) : -1;
+    HDI.fr = { ok: MTG.times.filter(frRawOk).length, dead: MTG.times.filter(frRawDead).length, n: MTG.times.length, on: FR.on };
   } else hdFr = -1;
   updateHd();
 }
@@ -1384,10 +1391,12 @@ function centerDay() {
 }
 // Indicateur de chargement : netteté des images satellites, France HD, ou photos aériennes en vue rapprochée
 let hdSat = -1, hdFr = -1;
+const HDI = { sat: null, fr: null, photo: null };     // détail des deux indicateurs, expliqué dans le panneau Stockage
 function updateHd() {
   const hd = $("hd"), o = orthoSlots[orthoSlots.length - 1], photo = o && orthoFade() * (o.ph ? 1 : centerDay()) > 0.5;
   const pct = photo ? (o.done < o.tiles.length ? Math.round(100 * o.done / o.tiles.length) : -1) : hdSat;
   const label = photo ? (o.ph ? "Photo" : o.src === "ign" ? "Photo aérienne" : "Sol HD") : "Netteté";
+  HDI.photo = photo ? { label, ok: o.done, n: o.tiles.length } : null;
   if (pct >= 0) { hd.textContent = `${label} ${pct} %`; hd.classList.add("show"); }
   else { hd.classList.remove("show"); hd.textContent = ""; }
   const hf = $("hdFr");
@@ -2489,15 +2498,58 @@ $("bSats").onclick = e => { const on = $("sats").classList.toggle("open"); e.cur
 const ST = { data: null, err: false, at: 0, timer: null };
 const LAYER_FR = { rgb_truecolour: "couleur", vis06_hrfi: "noir et blanc 500 m", ir105_hrfi: "infrarouge (nuit)" };
 const dayHm = t => (new Date(t).toDateString() === new Date().toDateString() ? "" : "hier ") + hm(t);
-function stMenu(open) {
+function stMenu(open, focus) {
   $("store").classList.toggle("open", open);
   $("bStore").classList.toggle("on", open);
   clearInterval(ST.timer); ST.timer = null;
+  // mise en avant de l'explication de l'indicateur sur lequel on a cliqué
+  for (const id of ["stIndFr", "stIndHd"]) $(id).classList.toggle("hl", open && focus === id);
   if (!open) return;
   $("sats").classList.remove("open"); $("bSats").classList.remove("on");
   if ($("photos").classList.contains("open")) phMenu(false);
   stRefresh(true);
   ST.timer = setInterval(() => stRefresh(false), 5000);
+  if (focus) requestAnimationFrame(() => $(focus).scrollIntoView({ block: "nearest", behavior: "smooth" }));
+  else $("store").scrollTop = 0;
+}
+// Explication détaillée des deux pourcentages affichés en bas de l'écran
+function stIndicators(avg, cfPct) {
+  const P = (a, b) => b ? Math.round(a / b * 100) + " %" : "–";
+  const set = (id, title, ps) => { $(id).querySelector("b").textContent = title;
+    $(id).querySelectorAll("p").forEach(e => e.remove()); $(id).insertAdjacentHTML("beforeend", ps.filter(Boolean).map(t => `<p>${t}</p>`).join("")); };
+  // France HD 24 h
+  const f = HDI.fr;
+  if (f && f.n) {
+    const left = f.n - f.ok - f.dead, done = left === 0;
+    set("stIndFr", `« France HD 24 h ${done ? "100" : hdFr} % »${done ? " · complet, l'indicateur est masqué" : ""}`, [
+      `<b style="display:inline">${f.ok} moments sur ${f.n}</b> des 24 dernières heures sont déjà reçus par votre appareil, en haute définition France (${P(f.ok, f.n)}).`,
+      `Un moment = une prise de vue de Meteosat-12, toutes les 10 minutes. Chacun compte 2 ou 3 fichiers : l'image couleur, l'image noir et blanc à 500 m (le jour) et l'infrarouge (la nuit).`,
+      done ? `Tout est là : la France se rejoue en HD sans rien télécharger.` :
+        `Il en manque ${left} (environ ${mo(left * 2.4 * avg)}). Ils se téléchargent en ce moment, 4 moments à la fois.`,
+      `Ces images viennent du <b style="display:inline">stock Cloudflare</b>, préparé à l'avance${cfPct != null ? ` (complet à ${Math.floor(cfPct * 100)} %)` : ""} : chacune arrive en quelques millisecondes, seule votre connexion compte.` +
+        (cfPct != null && cfPct < 1 ? ` Celles qui n'y sont pas encore sont demandées à EUMETSAT, plus lentement.` : ""),
+      f.dead ? `${f.dead} moment(s) introuvable(s) chez EUMETSAT, ignorés.` : "",
+      !f.on && !f.ok ? `La France n'est pas à l'écran : ces images ne se téléchargent que lorsqu'on la regarde.` : "",
+    ]);
+  } else set("stIndFr", "« France HD 24 h »", ["En attente de la liste des images de Meteosat-12."]);
+  // Netteté (ou photo en vue rapprochée)
+  const ph = HDI.photo, a = HDI.sat;
+  if (ph) {
+    set("stIndHd", `« ${ph.label} ${ph.ok < ph.n ? Math.round(100 * ph.ok / ph.n) : 100} % »`, [
+      `<b style="display:inline">${ph.ok} morceaux sur ${ph.n}</b> de la photo affichée sont reçus (${P(ph.ok, ph.n)}). La photo est découpée en carrés, téléchargés selon la zone et le zoom.`,
+      `Ces photos viennent directement de la NASA (GIBS), pas du stock Cloudflare. Elles sont fixes (une par jour ou par nuit).`,
+    ]);
+  } else if (a && a.n) {
+    const done = a.ok >= a.n;
+    set("stIndHd", `« Netteté ${done ? 100 : hdSat} % »${done ? " · complet, l'indicateur est masqué" : ""}`, [
+      `<b style="display:inline">${a.ok} images détaillées sur ${a.n}</b> sont prêtes pour la zone que vous regardez, au zoom actuel (${P(a.ok, a.n)}).`,
+      `Le globe arrive d'abord en résolution moyenne. Pour être net à ce zoom, chaque moment a besoin d'une image plus fine, limitée à la zone visible. Le pourcentage compte les moments en mémoire autour de l'instant affiché, pas toutes les 24 h.`,
+      `Par satellite : ${a.per.map(p => `${p.name} ${p.ok} / ${p.n}`).join(" · ")}.`,
+      `Ces images <b style="display:inline">ne sont pas dans le stock Cloudflare</b>, qui ne contient que la France HD : il faudrait trop d'enregistrements pour la limite gratuite. Elles viennent d'EUMETSAT, et du CIRA pour les GOES, Himawari et Meteosat-9, en passant par Cloudflare. Elles arrivent plus vite si quelqu'un les a déjà demandées.`,
+      `Zoomer ou se déplacer demande de nouvelles images : le pourcentage repart alors.`,
+    ]);
+  } else set("stIndHd", "« Netteté » · rien à charger", [
+    `À ce zoom, la vue d'ensemble suffit : aucune image détaillée n'est nécessaire. L'indicateur apparaît dès qu'on zoome.`]);
 }
 async function stRefresh(force) {
   stRender();
@@ -2600,6 +2652,7 @@ function stRender() {
         (ST.usage ? ` · ${mo(ST.usage)}` : "") + "<br>gardés 26 h, pour relire sans retélécharger"],
     ]);
   }
+  stIndicators(avg, cfPct);
   // --- Verdict ---
   let cls, title, sub;
   if (devFull) { cls = "ok"; title = "Vidéo prête : lecture immédiate"; sub = "Toutes les images des 24 h de cette vue sont déjà sur votre appareil."; }
@@ -2614,6 +2667,8 @@ function stRender() {
   $("stVerdict").className = cls; $("stTitle").textContent = title; $("stSub").textContent = sub;
 }
 $("bStore").onclick = () => stMenu(!$("store").classList.contains("open"));
+$("hdFr").onclick = e => { e.stopPropagation(); stMenu(true, "stIndFr"); };
+$("hd").onclick = e => { e.stopPropagation(); stMenu(true, "stIndHd"); };
 
 /* --- Photos du jour : menu et bandeau --- */
 function renderPhotos() {
