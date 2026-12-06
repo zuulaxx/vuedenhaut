@@ -1871,10 +1871,19 @@ const PHOTOS = [
   { id: "terra", name: "MODIS · Terra", res: "250 m", pass: "vers 11 h", layer: "MODIS_Terra_CorrectedReflectance_TrueColor", tms: 9, ext: "jpg" },
   { id: "n20", name: "VIIRS · NOAA-20", res: "375 m", pass: "vers 14 h", layer: "VIIRS_NOAA20_CorrectedReflectance_TrueColor", tms: 9, ext: "jpg" },
   { id: "n21", name: "VIIRS · NOAA-21", res: "375 m", pass: "vers 14 h", layer: "VIIRS_NOAA21_CorrectedReflectance_TrueColor", tms: 9, ext: "jpg" },
+  // Photos de nuit : la caméra « Day/Night Band » de VIIRS, assez sensible pour voir les lumières des villes et les
+  // nuages éclairés par la lune. Une vraie photo par nuit (vers 2 h), en noir et blanc. Rien n'est ajouté.
+  { id: "dnb20", name: "VIIRS nuit · NOAA-20", res: "750 m", pass: "vers 2 h", night: true,
+    layer: "VIIRS_NOAA20_DayNightBand_At_Sensor_Radiance", tms: 8, ext: "png" },
+  { id: "dnb21", name: "VIIRS nuit · NOAA-21", res: "750 m", pass: "vers 2 h", night: true,
+    layer: "VIIRS_NOAA21_DayNightBand_At_Sensor_Radiance", tms: 8, ext: "png" },
 ];
 const PH = { cur: null, date: null, latest: {}, probing: {}, mask: null };
 const ymd = t => new Date(t).toISOString().slice(0, 10);
 const dayFr = d => new Date(d + "T12:00:00Z").toLocaleDateString("fr-FR", { weekday: "short", day: "numeric", month: "short" });
+// passage de nuit vers 2 h du matin le jour d : « nuit du 5 au 6 déc. »
+const nightFr = d => { const a = new Date(Date.parse(d + "T12:00:00Z") - 864e5), b = new Date(d + "T12:00:00Z");
+  return `${a.getUTCDate()} au ${b.toLocaleDateString("fr-FR", { day: "numeric", month: "short" })}`; };
 const inPhotoBox = (lat, lon) => lon >= FR_BBOX[0] * DEG && lon <= FR_BBOX[2] * DEG && lat >= FR_BBOX[1] * DEG && lat <= FR_BBOX[3] * DEG;
 // Dernier jour disponible : la tuile du centre de la France (z5) n'est plus vide
 function phProbe(p) {
@@ -1882,7 +1891,7 @@ function phProbe(p) {
     for (let i = 0; i < 14; i++) {
       const d = ymd(Date.now() - i * 864e5);
       const b = await fetch(GIBS(p.layer, d, p.tms, 5, 16, 11, p.ext)).then(r => r.ok ? r.blob() : null).catch(() => null);
-      if (b && b.size > (p.stack ? 4000 : 6000)) { PH.latest[p.id] = d; renderPhotos(); return d; }
+      if (b && b.size > (p.stack || p.night ? 4000 : 6000)) { PH.latest[p.id] = d; renderPhotos(); return d; }
     }
     PH.latest[p.id] = ""; renderPhotos(); return "";
   })());
@@ -2465,9 +2474,10 @@ function renderPhotos() {
     `<span class="r">Meteosat · une image toutes les 10 min</span></button>`,
     ...PHOTOS.map(p => {
       const d = PH.latest[p.id];
-      return `<button class="ph${PH.cur === p ? " on" : ""}" data-id="${p.id}"${d === "" ? " disabled" : ""}><b>${p.name}</b>` +
-        `<span class="a">${d === undefined ? "…" : d ? dayFr(d) : "indisponible"}</span>` +
-        `<span class="r">${p.res} par pixel · passage ${p.pass}${p.stack ? " · 3 dernières semaines, sans nuages si possible" : ""}</span></button>`;
+      return (p.night && !PHOTOS[PHOTOS.indexOf(p) - 1].night ? `<h4>Nuit · lumières des villes</h4>` : "") +
+        `<button class="ph${PH.cur === p ? " on" : ""}" data-id="${p.id}"${d === "" ? " disabled" : ""}><b>${p.name}</b>` +
+        `<span class="a">${d === undefined ? "…" : d ? (p.night ? "nuit du " + nightFr(d) : dayFr(d)) : "indisponible"}</span>` +
+        `<span class="r">${p.res} par pixel · passage ${p.pass}${p.night ? " · vraie photo de nuit, noir et blanc" : ""}</span></button>`;
     })].join("");
 }
 function phMenu(open) {
@@ -2480,8 +2490,8 @@ function phBarUpdate() {
   $("phBar").classList.toggle("show", !!p);
   $("bPhoto").classList.toggle("on", !!p || $("photos").classList.contains("open"));
   if (!p) return;
-  $("phTxt").innerHTML = `<b>${p.name}</b> <span>${p.stack ? "jusqu’au " : ""}${dayFr(PH.date)}` +
-    `${p.stack ? "" : " · passage " + p.pass} · ${p.res}/pixel</span>`;
+  $("phTxt").innerHTML = `<b>${p.name}</b> <span>${p.night ? "nuit du " + nightFr(PH.date) : dayFr(PH.date)}` +
+    ` · passage ${p.pass} · ${p.res}/pixel</span>`;
   $("phNext").disabled = PH.date >= PH.latest[p.id];
 }
 async function phSelect(id) {
