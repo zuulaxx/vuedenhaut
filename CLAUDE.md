@@ -8,7 +8,7 @@
   - Il sert le site : le dossier `public/`, publié tel quel, sans build.
   - Il porte les relais d'images (`src/`).
   - Il lance toutes les 10 min le collecteur des images France.
-- Adresse : `vuedenhaut.<sous-domaine>.workers.dev`.
+- Adresse : https://vuedenhaut.zuulaxx.workers.dev (l'ancien `vuedenhaut.pages.dev` est supprimé).
 - **Publier = pousser sur `main`.** Cloudflare redéploie tout seul.
 - Reste sur l'offre **gratuite** de Cloudflare, sans carte : aucune fonction payante.
 - Ne touche jamais aux autres projets Cloudflare de l'utilisateur (`carbuzen`, `leveretcoucherdusoleil`).

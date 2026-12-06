@@ -3,7 +3,7 @@
 La Terre en direct vue de l'espace, avec un zoom très fin sur la France.
 Le site marche sur ordinateur, tablette et téléphone.
 
-**Site en ligne : Worker Cloudflare `vuedenhaut` (adresse en `workers.dev`)**
+**Site en ligne : https://vuedenhaut.zuulaxx.workers.dev**
 
 ## Ce que montre le site
 
