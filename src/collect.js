@@ -17,21 +17,37 @@ const INDEX = "_index";
 
 // état du collecteur, pour le panneau « Stockage » du site (adresse /etat-collecte).
 // Uniquement des chiffres sur les images : aucune donnée de visiteur.
+const KV_FREE_BYTES = 1e9, KV_FREE_WRITES = 1000;
 export async function status(env) {
   const idx = await env.FRKV.get(INDEX, { type: "json" }) || {};
-  const vals = Object.entries(idx.items || {}), layers = {};
+  const vals = Object.entries(idx.items || {}), layers = {}, now = Date.now();
   let bytes = 0, sized = 0, newest = 0, oldest = 0;
+  const delays = [];
   for (const [qs, v] of vals) {
-    const t = tOf(v), l = /layers=[^:]*:([a-z0-9_]+)/.exec(qs)?.[1] || "?";
-    layers[l] = (layers[l] || 0) + 1;
-    if (Array.isArray(v) && v[1]) { bytes += v[1]; sized++; }
+    const t = tOf(v), l = /layers=[^:]*:([a-z0-9_]+)/.exec(qs)?.[1] || "?", L = layers[l] || (layers[l] = { images: 0, octets: 0, n: 0 });
+    L.images++;
+    if (Array.isArray(v) && v[1]) { bytes += v[1]; sized++; L.octets += v[1]; L.n++; }
+    // délai prise de vue → disponible chez Cloudflare : images enregistrées au fil de l'eau (pas le rattrapage)
+    if (Array.isArray(v) && v[2] && v[2] - t < 3600e3) delays.push(v[2] - t);
     newest = Math.max(newest, t); oldest = oldest ? Math.min(oldest, t) : t;
   }
+  const avg = sized ? bytes / sized : null, sum = idx.summary || {};
   const last = typeof idx.last === "string" ? Date.parse(idx.last) : idx.last || null;
-  return Response.json({ maintenant: Date.now(), dernierPassage: last, cadenceMin: 10, stockees: vals.length,
-    octets: sized ? Math.round(bytes / sized * vals.length) : null, parCouche: layers, plusRecente: newest || null, plusAncienne: oldest || null,
-    ecrituresJour: idx.writes || 0, limiteEcrituresJour: 1000, ...(idx.summary || {}) },
-    { headers: { "Cache-Control": "no-store" } });
+  for (const L of Object.values(layers)) { L.octets = L.n ? Math.round(L.octets / L.n * L.images) : null; delete L.n; }
+  delays.sort((a, b) => a - b);
+  return Response.json({
+    maintenant: now, cadenceMin: 10, imagesParPassage: MAX_FETCH, conservationH: TTL_S / 3600,
+    dernierPassage: last, prochainPassage: Math.ceil((now + 1000) / 600e3) * 600e3,
+    passage: idx.run || null,                       // dernier passage : images ajoutées, octets, durée
+    stockees: vals.length, octets: avg ? Math.round(avg * vals.length) : null, tailleMoyenne: avg ? Math.round(avg) : null,
+    limiteStockage: KV_FREE_BYTES, parCouche: layers,
+    plusRecente: newest || null, plusAncienne: oldest || null,
+    delaiMoyen: delays.length >= 3 ? delays[delays.length >> 1] : null,
+    ecrituresJour: idx.writes || 0, limiteEcrituresJour: KV_FREE_WRITES, plafondEcritures: MAX_WRITES_DAY,
+    jour: idx.dayStats || null, total: idx.total || null,
+    resteOctets: avg && sum.reste != null ? Math.round(avg * sum.reste) : null,
+    ...sum,
+  }, { headers: { "Cache-Control": "no-store" } });
 }
 
 async function times() {
@@ -51,7 +67,7 @@ function parseDur(s) {
   return m ? ((+m[1] || 0) * 60 + (+m[2] || 10)) * 60e3 : 600e3;
 }
 
-const tOf = v => Array.isArray(v) ? v[0] : v;        // entrée de l'index : [heure, octets] (ou heure seule)
+const tOf = v => Array.isArray(v) ? v[0] : v;        // entrée de l'index : [heure de prise de vue, octets, enregistrée à]
 
 export async function collect(env) {
   const now = Date.now(), today = new Date(now).toISOString().slice(0, 10);
@@ -70,12 +86,12 @@ export async function collect(env) {
     if (!(qs in items) && !((fails[qs]?.n || 0) >= 3)) todo.push({ qs, t });
   }
 
-  let waiting = 0;
+  let waiting = 0, added = 0, addedBytes = 0;
   const budget = Math.min(MAX_FETCH, MAX_WRITES_DAY - 1 - writes), queue = todo.slice(0, Math.max(0, budget));
   await Promise.all(Array.from({ length: CONC }, async () => {
     for (let job; (job = queue.shift());) {
       const r = await save(env, job.qs).catch(() => "erreur");
-      if (typeof r === "number") { items[job.qs] = [job.t, r]; writes++; }
+      if (typeof r === "number") { items[job.qs] = [job.t, r, Date.now()]; writes++; added++; addedBytes += r; }
       else if (r === "erreur") fails[job.qs] = { t: job.t, n: (fails[job.qs]?.n || 0) + 1 };
       else waiting++;     // pas encore publiée chez EUMETSAT : on réessaiera à la prochaine exécution
     }
@@ -93,7 +109,11 @@ export async function collect(env) {
   const summary = { attendues: wanted.length, presentes: have, reste: left,
     echecs: Object.values(fails).filter(f => f.n >= 3).length, enAttente: waiting,
     derniereEumetsat: list[0] || null, heures: hours.filter(h => h[2]) };
-  await env.FRKV.put(INDEX, JSON.stringify({ items, fails, day: today, writes: writes + 1, last: now, summary }));
+  // compteurs : aujourd'hui (UTC) et depuis la mise en service
+  const ds = idx.day === today && idx.dayStats || { images: 0, octets: 0 }, tot = idx.total || { images: 0, octets: 0, depuis: now };
+  ds.images += added; ds.octets += addedBytes; tot.images += added; tot.octets += addedBytes;
+  const run = { images: added, octets: addedBytes, dureeMs: Date.now() - now, essais: Math.max(0, Math.min(budget, todo.length)) };
+  await env.FRKV.put(INDEX, JSON.stringify({ items, fails, day: today, writes: writes + 1, last: now, run, dayStats: ds, total: tot, summary }));
 }
 
 async function save(env, qs) {
